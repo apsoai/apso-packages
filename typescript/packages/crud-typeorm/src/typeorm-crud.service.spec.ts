@@ -397,6 +397,94 @@ describe('TypeOrmCrudService', () => {
     });
   });
 
+  describe('default order (#92)', () => {
+    const req = (over: Partial<ParsedRequest['parsed']> = {}, query: any = {}): ParsedRequest => ({
+      query,
+      options: {},
+      parsed: {
+        fields: [], paramsFilter: [], search: {}, filter: [], or: [], join: [],
+        sort: [], limit: 20, offset: 0, page: 1, cache: 0, ...over,
+      },
+    });
+
+    beforeEach(() => {
+      (mockQueryBuilder.getMany as jest.Mock).mockResolvedValue([]);
+      (mockQueryBuilder.getManyAndCount as jest.Mock).mockResolvedValue([[], 0]);
+    });
+
+    const expectPkOrderOnly = () => {
+      expect(mockQueryBuilder.orderBy).toHaveBeenCalledTimes(1);
+      expect(mockQueryBuilder.orderBy).toHaveBeenCalledWith('entity.id', 'ASC');
+      expect(mockQueryBuilder.addOrderBy).not.toHaveBeenCalled();
+    };
+
+    it('orders by the primary key when the request sends no sort', async () => {
+      await service.getMany(req());
+      expectPkOrderOnly();
+    });
+
+    it('treats a missing sort like an empty one', async () => {
+      await service.getMany(req({ sort: undefined as any }));
+      expectPkOrderOnly();
+    });
+
+    it('orders by every column of a composite primary key, in key order', async () => {
+      const repo = {
+        ...mockRepository,
+        metadata: { primaryColumns: [{ propertyName: 'tenantId' }, { propertyName: 'id' }] },
+      } as unknown as Repository<TestEntity>;
+      service = new TypeOrmCrudService(repo, {});
+      await service.getMany(req());
+      expect(mockQueryBuilder.orderBy).toHaveBeenCalledTimes(1);
+      expect(mockQueryBuilder.orderBy).toHaveBeenCalledWith('entity.tenantId', 'ASC');
+      expect(mockQueryBuilder.addOrderBy).toHaveBeenCalledTimes(1);
+      expect(mockQueryBuilder.addOrderBy).toHaveBeenCalledWith('entity.id', 'ASC');
+    });
+
+    it('keeps a caller sort as is and adds no primary-key order (nestjsx)', async () => {
+      await service.getMany(req({ sort: [{ field: 'name', order: 'ASC' }] }, { sort: 'name,ASC' }));
+      expect(mockQueryBuilder.orderBy).toHaveBeenCalledTimes(1);
+      expect(mockQueryBuilder.orderBy).toHaveBeenCalledWith('entity.name', 'ASC', undefined);
+      expect(mockQueryBuilder.addOrderBy).not.toHaveBeenCalled();
+    });
+
+    it('keeps a caller sort as is and adds no primary-key order (PostgREST)', async () => {
+      await service.getMany(
+        req({ dialect: 'postgrest', sort: [{ field: 'name', order: 'ASC' }] } as any, { order: 'name.asc' })
+      );
+      expect(mockQueryBuilder.orderBy).toHaveBeenCalledTimes(1);
+      expect(mockQueryBuilder.orderBy).toHaveBeenCalledWith('entity.name', 'ASC', undefined);
+      expect(mockQueryBuilder.addOrderBy).not.toHaveBeenCalled();
+    });
+
+    it('applies on the paginated envelope path', async () => {
+      await service.getMany(req({ limit: 2, offset: 2 }, { limit: 2, offset: 2 }));
+      expect(mockQueryBuilder.getManyAndCount).toHaveBeenCalled();
+      expectPkOrderOnly();
+    });
+
+    it('applies on the bare array path with a limit', async () => {
+      service = new TypeOrmCrudService(mockRepository, {});
+      await service.getMany(req({ limit: 2 }, { limit: 2 }));
+      expect(mockQueryBuilder.getManyAndCount).not.toHaveBeenCalled();
+      expect(mockQueryBuilder.limit).toHaveBeenCalledWith(2);
+      expectPkOrderOnly();
+    });
+
+    it('applies on the bare array path without a limit', async () => {
+      service = new TypeOrmCrudService(mockRepository, {});
+      await service.getMany(req());
+      expect(mockQueryBuilder.getManyAndCount).not.toHaveBeenCalled();
+      expectPkOrderOnly();
+    });
+
+    it('applies on the PostgREST bare array path', async () => {
+      await service.getMany(req({ dialect: 'postgrest', limit: 2, offset: 2 } as any, { limit: 2, offset: 2 }));
+      expect(mockQueryBuilder.getManyAndCount).not.toHaveBeenCalled();
+      expectPkOrderOnly();
+    });
+  });
+
   describe('getOne', () => {
     it('should return single entity', async () => {
       const mockEntity = { id: 1, name: 'Test', status: 'Active', createdAt: new Date() };
