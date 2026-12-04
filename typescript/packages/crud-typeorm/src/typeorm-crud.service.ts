@@ -916,6 +916,13 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
           queryBuilder.addOrderBy(field, order, nulls);
         }
       });
+    } else {
+      // No caller sort: order by the primary key so offset paging is stable
+      // (without ORDER BY, Postgres returns rows in heap order) (#92).
+      this.rootPrimaryKeys().forEach((pk, index) => {
+        if (index === 0) queryBuilder.orderBy(`entity.${pk}`, 'ASC');
+        else queryBuilder.addOrderBy(`entity.${pk}`, 'ASC');
+      });
     }
   }
 
