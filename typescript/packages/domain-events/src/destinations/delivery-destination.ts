@@ -17,7 +17,12 @@ export const DOMAIN_EVENT_DESTINATIONS = 'DOMAIN_EVENT_DESTINATIONS';
  * the relay retries (at-least-once delivery; consumers dedupe on `event.id`).
  */
 export interface DeliveryDestination {
-  /** The destination's stable name, matching its `EVENTS_DESTINATION` token. */
+  /**
+   * The destination's stable name. For built-in adapters it matches the
+   * `EVENTS_DESTINATION` token. A destination passed to
+   * `DomainEventsModule.forRoot({ destinations })` can use any name and needs
+   * no env registration.
+   */
   readonly name: string;
 
   /**

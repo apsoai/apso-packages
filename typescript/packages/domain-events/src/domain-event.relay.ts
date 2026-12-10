@@ -43,7 +43,8 @@ export const DOMAIN_EVENT_POLL_INTERVAL = 'DOMAIN_EVENT_POLL_INTERVAL';
  *
  * DELIVERY: `publish()` fans each event out to every ACTIVE
  * {@link DeliveryDestination} (chosen at runtime via the `EVENTS_DESTINATION`
- * env var). Any thrown error bubbles so the relay retries.
+ * env var, plus any `destinations` passed to `DomainEventsModule.forRoot`).
+ * Any thrown error bubbles so the relay retries.
  *
  * DUPLICATES — IMPORTANT: delivery is tracked at the event grain (a single
  * `events.status`), NOT per (event × destination). With MORE THAN ONE active
@@ -158,7 +159,7 @@ export class DomainEventRelay
    * bubbles so the relay retries (and, with multiple destinations, re-sends to
    * ALL of them — see the class doc on mandatory consumer-side dedupe). Override
    * to change delivery behavior. When no destination is active (empty
-   * EVENTS_DESTINATION), this throws so the misconfiguration surfaces.
+   * EVENTS_DESTINATION and no forRoot destinations), this throws so the misconfiguration surfaces.
    */
   async publish(event: DomainEvent): Promise<void> {
     if (this.destinations?.length) {
@@ -167,7 +168,8 @@ export class DomainEventRelay
     }
     throw new Error(
       'DomainEventRelay.publish() has no active destinations — set ' +
-        'EVENTS_DESTINATION (comma-separated) or override publish()',
+        'EVENTS_DESTINATION (comma-separated), pass destinations to ' +
+        'DomainEventsModule.forRoot, or override publish()',
     );
   }
 }
