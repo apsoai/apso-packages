@@ -33,6 +33,7 @@ import { Product } from './product/product.entity';
       entities: [Product], // the CLI-emitted manifest of opted-in entities
       // mapper?: MyDomainEventMapper,  // optional override
       // pollIntervalMs?: 5000,         // optional, default 5000
+      // destinations?: [new MskDestination()], // optional custom transports
     }),
   ],
 })
@@ -45,8 +46,9 @@ dependency**.
 
 ## Delivery destinations
 
-Active destinations are chosen ENTIRELY at runtime from `EVENTS_DESTINATION`
-(comma-separated → fan-out). Unknown name → startup error.
+Active destinations are the adapters `EVENTS_DESTINATION` selects at runtime
+(comma-separated → fan-out), followed by any `destinations` passed to
+`forRoot`. Unknown `EVENTS_DESTINATION` name → startup error.
 
 | name | env | dependency |
 |---|---|---|
@@ -57,6 +59,19 @@ Active destinations are chosen ENTIRELY at runtime from `EVENTS_DESTINATION`
 
 The webhook adapter signs with [Standard Webhooks](https://www.standardwebhooks.com/)
 (`webhook-id`, `webhook-timestamp`, `webhook-signature: v1,<sig>`).
+
+### Custom destinations
+
+Pass your own `DeliveryDestination` instances to
+`forRoot({ destinations: [...] })` to deliver over a transport the library does
+not ship. They are appended after the env-selected adapters.
+
+- The instances are built by you outside Nest DI, so you own their connect and
+  disconnect.
+- If `EVENTS_DESTINATION` is also set, both sets receive every event, and the
+  dedupe rule below applies.
+- To use only the custom set, leave `EVENTS_DESTINATION` unset. Gate the option
+  in code per environment when needed.
 
 ## Duplicates — consumer-side dedupe is MANDATORY with multiple destinations
 

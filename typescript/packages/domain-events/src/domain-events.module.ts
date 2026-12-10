@@ -15,7 +15,11 @@ import {
   DefaultDomainEventMapper,
   DomainEventMapper,
 } from './domain-event.mapper';
-import { DOMAIN_EVENT_DESTINATIONS, buildDestinations } from './destinations';
+import {
+  DeliveryDestination,
+  DOMAIN_EVENT_DESTINATIONS,
+  buildDestinations,
+} from './destinations';
 
 /**
  * Options for {@link DomainEventsModule.forRoot}.
@@ -40,6 +44,15 @@ export interface DomainEventsModuleOptions {
    * {@link DEFAULT_POLL_INTERVAL_MS} (5000).
    */
   pollIntervalMs?: number;
+
+  /**
+   * Custom {@link DeliveryDestination} instances, appended after the adapters
+   * `EVENTS_DESTINATION` selects. Leave `EVENTS_DESTINATION` unset to make
+   * this list the whole active set. The instances are built by the caller
+   * outside Nest DI, so the caller owns their connect and disconnect. With more
+   * than one active destination, consumers MUST dedupe on `event.id`.
+   */
+  destinations?: DeliveryDestination[];
 }
 
 /**
@@ -52,7 +65,8 @@ export interface DomainEventsModuleOptions {
  * - {@link DOMAIN_EVENT_MAPPER} controls event-type/payload semantics; pass a
  *   `mapper` to override.
  * - {@link DOMAIN_EVENT_DESTINATIONS} is the set of ACTIVE delivery adapters,
- *   built from the `EVENTS_DESTINATION` env var at runtime.
+ *   built from the `EVENTS_DESTINATION` env var at runtime, followed by any
+ *   `destinations` passed to `forRoot`.
  *
  * MULTI-DATASOURCE: `@EventSubscriber()` auto-registers on the default
  * DataSource; for additional named DataSources, register this module (or the
@@ -80,7 +94,10 @@ export class DomainEventsModule {
       },
       {
         provide: DOMAIN_EVENT_DESTINATIONS,
-        useFactory: () => buildDestinations(),
+        useFactory: () => [
+          ...buildDestinations(),
+          ...(options.destinations ?? []),
+        ],
       },
     ];
 

@@ -4,7 +4,9 @@ import {
   MAX_ATTEMPTS,
 } from './domain-event.relay';
 import { DomainEvent } from './domain-event.entity';
-import { DeliveryDestination } from './destinations';
+import { FactoryProvider, Provider } from '@nestjs/common';
+import { DeliveryDestination, DOMAIN_EVENT_DESTINATIONS } from './destinations';
+import { DomainEventsModule } from './domain-events.module';
 
 function makeEvent(over: Partial<DomainEvent> = {}): DomainEvent {
   return {
@@ -32,6 +34,19 @@ function mockRepo(pending: DomainEvent[]): {
     }),
   } as unknown as Repository<DomainEvent>;
   return { repo, saved };
+}
+
+/** Resolves the DOMAIN_EVENT_DESTINATIONS provider the way Nest would. */
+function resolveDestinations(
+  destinations?: DeliveryDestination[],
+): DeliveryDestination[] {
+  const mod = DomainEventsModule.forRoot(
+    destinations === undefined ? { entities: [] } : { entities: [], destinations },
+  );
+  const provider = (mod.providers as Provider[]).find(
+    (p) => typeof p === 'object' && 'provide' in p && p.provide === DOMAIN_EVENT_DESTINATIONS,
+  ) as FactoryProvider<DeliveryDestination[]>;
+  return provider.useFactory() as DeliveryDestination[];
 }
 
 describe('DomainEventRelay.processPending', () => {
@@ -106,6 +121,48 @@ describe('DomainEventRelay.processPending', () => {
     // publish() throws → handled as a delivery failure
     expect(event.attempts).toBe(1);
     expect(event.status).toBe('pending');
+  });
+});
+
+describe('DomainEventRelay with forRoot destinations', () => {
+  const OLD_ENV = process.env;
+
+  beforeEach(() => {
+    process.env = { ...OLD_ENV };
+    delete process.env.EVENTS_DESTINATION;
+  });
+
+  afterEach(() => {
+    process.env = OLD_ENV;
+  });
+
+  it('[12.5] keeps the no-destination retry path for an empty resolved set', async () => {
+    const event = makeEvent({ attempts: 0 });
+    const { repo } = mockRepo([event]);
+    const destinations = resolveDestinations([]);
+    expect(destinations).toEqual([]);
+    const relay = new DomainEventRelay(repo, destinations);
+
+    await relay.processPending();
+
+    expect(event.attempts).toBe(1);
+    expect(event.status).toBe('pending');
+  });
+
+  it('[12.6] delivers a pending event to a custom destination', async () => {
+    const event = makeEvent();
+    const { repo } = mockRepo([event]);
+    const msk: DeliveryDestination = {
+      name: 'msk',
+      send: jest.fn().mockResolvedValue(undefined),
+    };
+    const relay = new DomainEventRelay(repo, resolveDestinations([msk]));
+
+    await relay.processPending();
+
+    expect(msk.send).toHaveBeenCalledTimes(1);
+    expect(msk.send).toHaveBeenCalledWith(event);
+    expect(event.status).toBe('published');
   });
 });
 

@@ -53,7 +53,7 @@ Interface with two methods (provide a default impl; app can override):
 
 ## 5. Delivery destinations — runtime-selected, lazy deps
 
-Active destination(s) are chosen ENTIRELY at runtime from the `EVENTS_DESTINATION` env var (comma-separated → fan-out). There is no build-time/config selection. A factory maps each name to its adapter; an unknown value is a startup error.
+Active destination(s) are chosen at runtime from the `EVENTS_DESTINATION` env var (comma-separated → fan-out). There is no build-time/`.apsorc` selection. A factory maps each name to its adapter; an unknown value is a startup error. Implementations may also append consumer-supplied destination instances after the env-selected set; TypeScript does this through `forRoot({ destinations })` (Python and Go parity is not yet implemented).
 
 Adapters (implement all four):
 | name | env | dependency |
@@ -89,7 +89,7 @@ secret    = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
 ## 7. Public wiring API + the CLI manifest
 
 `.apsorc` `emitEvents` is the *signal*. The CLI emits a **manifest** = the list of opted-in entities. The library consumes that list at wiring time:
-- **TS:** `DomainEventsModule.forRoot({ entities: EVENT_EMITTING_ENTITIES, mapper?, pollIntervalMs? })`.
+- **TS:** `DomainEventsModule.forRoot({ entities: EVENT_EMITTING_ENTITIES, mapper?, pollIntervalMs?, destinations? })`.
 - **Python:** `register_domain_events(app/engine, entities=[...], mapper=None, poll_interval=5.0)`.
 - **Go:** `domainevents.Register(db, domainevents.Options{ Entities: []any{...}, Mapper: ..., PollInterval: ... })`.
 
