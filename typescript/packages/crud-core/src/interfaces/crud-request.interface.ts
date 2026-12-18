@@ -5,6 +5,8 @@
  * compatible with nestjsx/crud but with enhanced type safety.
  */
 
+import type { RouteOptions } from './crud-controller.interface';
+
 export interface CrudRequestQuery {
   fields?: string[];
   filter?: FilterCondition[];
@@ -91,6 +93,10 @@ export interface ParsedRequestParams {
   limit: number;
   offset: number;
   page: number;
+  /**
+   * The request's `cache` parameter. Undefined when the request did not
+   * send one (as in nestjsx); `cache=0` skips the query result cache.
+   */
   cache: number;
   /**
    * Which parser produced this request. Only the PostgREST parser sets it;
@@ -177,6 +183,8 @@ export interface CrudRequestOptions {
     limit?: number;
     maxLimit?: number;
     alwaysPaginate?: boolean;
+    /** Milliseconds to cache reads for, or true for TypeORM's default. */
+    cache?: number | boolean;
   };
   routes?: {
     only?: string[];
@@ -184,10 +192,10 @@ export interface CrudRequestOptions {
     // nestjsx allows per-route config keys alongside only/exclude.
     getManyBase?: any;
     getOneBase?: any;
-    createOneBase?: any;
+    createOneBase?: Pick<RouteOptions, 'returnShallow'> & Record<string, any>;
     createManyBase?: any;
-    updateOneBase?: any;
-    replaceOneBase?: any;
+    updateOneBase?: Pick<RouteOptions, 'allowParamsOverride' | 'returnShallow'> & Record<string, any>;
+    replaceOneBase?: Pick<RouteOptions, 'allowParamsOverride' | 'returnShallow'> & Record<string, any>;
     deleteOneBase?: any;
     recoverOneBase?: any;
   };
@@ -224,5 +232,5 @@ export interface QueryOptions {
   limit?: number;
   maxLimit?: number;
   alwaysPaginate?: boolean;
-  cache?: number;
+  cache?: number | boolean;
 }

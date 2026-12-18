@@ -88,6 +88,7 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
     const aliases = this.applyJoins(queryBuilder, req);
     this.applyWhere(queryBuilder, req, aliases);
     this.applySort(queryBuilder, req, aliases);
+    this.applyCache(queryBuilder, req);
 
     const isPostgrest = req.parsed.dialect === 'postgrest';
     const paginated = this.decidePagination(req);
@@ -255,6 +256,7 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
     this.applySelect(queryBuilder, req);
     const aliases = this.applyJoins(queryBuilder, req);
     this.applyWhere(queryBuilder, req, aliases);
+    this.applyCache(queryBuilder, req);
 
     const isPostgrest = req.parsed.dialect === 'postgrest';
     const entity = await this.run(() => queryBuilder.getOne(), isPostgrest);
@@ -275,7 +277,8 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
     // instant comes back shifted; @apso/crud echoes the correct UTC instant.
     // We do NOT replicate that timezone bug (Matt's decision, 2026-07-29) —
     // the parity corpus marks #44 as an accepted divergence, not a mismatch.
-    return await this.saveNew(req, [body], entity) as unknown as T;
+    const saved = await this.saveNew(req, [body], entity);
+    return this.routeOptions(req, 'createOneBase').returnShallow ? saved : this.shapeResponse(req, saved);
   }
 
   async createMany(req: ParsedRequest, dto: CreateManyDto<T>): Promise<CreateManyResponse<T>> {
@@ -380,8 +383,13 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
       // nestjsx strips primary keys from the update body: a client echoing a
       // fetched entity back through PATCH (or sending {id: 999}) must never
       // rewrite the row's identity. The target row is always the fetched one.
-      const body = this.stripPrimaryKeys(this.withAuthPersist(req, dto));
-      return await manager.save(this.repository.target, { ...entity, ...body } as any);
+      // Route values win over the body unless allowParamsOverride is on;
+      // auth.persist wins over both (#106).
+      const { allowParamsOverride, returnShallow } = this.routeOptions(req, 'updateOneBase');
+      const merged = allowParamsOverride ? dto : this.pinRouteValues(req, dto);
+      const body = this.stripPrimaryKeys(this.withAuthPersist(req, merged));
+      const saved = await manager.save(this.repository.target, { ...entity, ...body } as any);
+      return returnShallow ? saved : this.shapeResponse(req, saved);
     });
   }
 
@@ -394,13 +402,84 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
       throw new NotFoundException(`${this.entityName()} not found`);
     }
 
-    // PUT keeps the target row's identity (from the route), never the body's.
-    const body = this.stripPrimaryKeys(this.withAuthPersist(req, dto));
-    // Echo the saved entity as-is; the #44 timestamp divergence is intended
-    // (see createOne — we keep the correct UTC instant, not nestjsx's shift).
-    return await this.repository.save(
+    // Route values win over the body unless allowParamsOverride is on, when
+    // they only fill fields the body leaves out; auth.persist wins over both
+    // (#106). PUT keeps the target row's identity (from the route), never
+    // the body's.
+    const { allowParamsOverride, returnShallow } = this.routeOptions(req, 'replaceOneBase');
+    const merged = allowParamsOverride
+      ? { ...this.routeValues(req), ...(dto as any) }
+      : this.pinRouteValues(req, dto);
+    const body = this.stripPrimaryKeys(this.withAuthPersist(req, merged));
+    // Echo the saved entity; the #44 timestamp divergence is intended (see
+    // createOne — we keep the correct UTC instant, not nestjsx's shift).
+    const saved = await this.repository.save(
       { ...body, ...this.primaryKeyValues(entity) } as any
     );
+    return returnShallow ? saved : this.shapeResponse(req, saved);
+  }
+
+  /** The @Crud options of one route, such as routes.updateOneBase (empty when unset). */
+  protected routeOptions(
+    req: ParsedRequest,
+    route: 'createOneBase' | 'updateOneBase' | 'replaceOneBase',
+  ): { allowParamsOverride?: boolean; returnShallow?: boolean } {
+    return (req.options?.routes as any)?.[route] ?? {};
+  }
+
+  /** The route's parameters (/authors/:authorId/posts/:id) as {field: value}. */
+  protected routeValues(req: ParsedRequest): Record<string, any> {
+    const out: Record<string, any> = {};
+    for (const condition of req.parsed.paramsFilter ?? []) {
+      if (condition.operator === '$eq') out[condition.field] = condition.value;
+    }
+    return out;
+  }
+
+  /**
+   * A mutation body with each route parameter set to the route's value, so
+   * PATCH /authors/1/posts/1 with {"authorId": 2} keeps authorId 1. A relation
+   * object that fills one of those columns ({"author": {"id": 2}}) is dropped
+   * for the same reason.
+   */
+  protected pinRouteValues<D>(req: ParsedRequest, dto: D): D {
+    const route = this.routeValues(req);
+    const fields = Object.keys(route);
+    if (fields.length === 0 || !dto || typeof dto !== 'object') return dto;
+    const out: any = { ...dto, ...route };
+    this.dropRelationsFor(out, fields);
+    return out;
+  }
+
+  /** Delete each relation whose join column is one of `fields`: TypeORM saves a relation object in place of its column. */
+  protected dropRelationsFor(out: Record<string, any>, fields: string[]): void {
+    for (const relation of this.repository.metadata?.relations ?? []) {
+      if (relation.joinColumns.some(column => fields.includes(column.propertyName))) {
+        delete out[relation.propertyName];
+      }
+    }
+  }
+
+  /**
+   * The response of a mutation when returnShallow is off: the saved row with
+   * only the keys a read of it returns. Every own key that is neither a
+   * column getSelect() picks for this request (so no query.exclude column,
+   * and only ?fields= when the request names them) nor a relation property
+   * is removed, in place, so the entity keeps its class. nestjsx re-reads the
+   * row instead; this issues no second query and keeps the #44 timestamp
+   * decision. It does not load eager joins the re-read would return.
+   * Without entity metadata the row is returned unchanged.
+   */
+  protected shapeResponse<R>(req: ParsedRequest, saved: R): R {
+    if (!saved || typeof saved !== 'object' || !this.rootColumnNames()) return saved;
+    const keep = new Set<string>(
+      this.getSelect(req.parsed, this.queryOptions(req)).map(column => column.replace(/^entity\./, '').split('.')[0]),
+    );
+    for (const relation of this.repository.metadata?.relations ?? []) keep.add(relation.propertyName);
+    for (const key of Object.keys(saved as any)) {
+      if (!keep.has(key)) delete (saved as any)[key];
+    }
+    return saved;
   }
 
   /**
@@ -414,11 +493,7 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
     const out: any = { ...dto, ...persist };
     // TypeORM saves a relation object in place of its join column. A relation
     // whose column is pinned is dropped, so the pinned value is the one saved.
-    for (const relation of this.repository.metadata?.relations ?? []) {
-      if (relation.joinColumns.some(column => column.propertyName in persist)) {
-        delete out[relation.propertyName];
-      }
-    }
+    this.dropRelationsFor(out, Object.keys(persist));
     return out;
   }
 
@@ -520,17 +595,46 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
    */
   protected applySelect(queryBuilder: SelectQueryBuilder<T>, req: ParsedRequest): void {
     const fields = req.parsed.fields;
+    const options = this.queryOptions(req);
+    // query.exclude and query.persist shape a read with no ?fields= too, so
+    // an excluded column never appears (#106). Without entity metadata the
+    // column list is unknown, and the read is left as it was.
+    const shaped = Boolean(options.exclude?.length || options.persist?.length) && this.rootColumnNames() !== null;
 
-    if (fields && fields.length > 0) {
+    if ((fields && fields.length > 0) || shaped) {
       // PostgREST answers an unknown column with a 400. (nestjsx drops it, #42.)
       if (req.parsed.dialect === 'postgrest') {
         const known = this.rootColumnNames();
-        const unknown = known && fields.find(f => !known.has(f));
+        const unknown = known && (fields ?? []).find(f => !known.has(f));
         if (unknown) throw new BadRequestException(`Unknown column '${unknown}' in select`);
       }
-      const selectFields = this.getSelect(req.parsed, this.options.query);
+      const selectFields = this.getSelect(req.parsed, options);
       queryBuilder.select(selectFields);
     }
+  }
+
+  /**
+   * The query options in force for a request: the service's own, with the
+   * controller's @Crud query options (which reach the service on
+   * req.options) over them.
+   */
+  protected queryOptions(req: ParsedRequest): QueryOptions {
+    return { ...(this.options.query as QueryOptions), ...(req.options?.query as QueryOptions) };
+  }
+
+  /**
+   * query.cache: cache the read in TypeORM's query result cache, for that
+   * many milliseconds or, for true, TypeORM's default duration. A request
+   * that sends cache=0 turns it off, also under a DataSource whose cache is
+   * alwaysEnabled. TypeORM caches only when the DataSource sets `cache`.
+   * nestjsx passes an array as the cache id, which TypeORM 0.3 ignores, so
+   * nestjsx does not cache at all here (accepted divergence, #106).
+   */
+  protected applyCache(queryBuilder: SelectQueryBuilder<T>, req: ParsedRequest): void {
+    const cache = this.queryOptions(req).cache;
+    if (!cache) return;
+    if (req.parsed.cache === 0) queryBuilder.cache(false);
+    else queryBuilder.cache(cache === true ? true : Number(cache));
   }
 
   /** Entity display name for error messages (nestjsx uses the class name). */
@@ -632,16 +736,39 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
    */
   protected getSelect(
     parsed: ParsedRequestParams,
-    _options?: QueryOptions
+    options?: QueryOptions
   ): string[] {
+    const exclude = new Set(options?.exclude ?? []);
     // nestjsx silently drops unknown field names (clients build field lists
     // dynamically; a stale name must not 500 the endpoint — #42).
     const known = this.rootColumnNames();
-    const requested = (parsed.fields || []).filter(f => IDENTIFIER.test(f) && (!known || known.has(f)));
-    // nestjsx always includes the primary key(s), PK first; dedup fixes
-    // nestjsx issue #777.
-    const uniqueFields = [...new Set([...this.rootPrimaryKeys(), ...requested])];
+    const isColumn = (f: string) => IDENTIFIER.test(f) && (!known || known.has(f));
+    const fields = parsed.fields || [];
+    // Requested columns minus query.exclude; with no ?fields=, every column
+    // minus query.exclude (nestjsx getAllowedColumns). Columns TypeORM hides
+    // (select: false) stay out of that default list, so configuring exclude
+    // or persist never starts returning one (accepted divergence, #106).
+    const columns = fields.length
+      ? fields.filter(f => isColumn(f) && !exclude.has(f))
+      : this.selectableColumns().filter(f => !exclude.has(f));
+    // query.persist and the primary key are added after exclude, as in
+    // nestjsx, so a column named in both exclude and persist (or an excluded
+    // primary key) is still returned. The primary key comes first and each
+    // column once (nestjsx issue #777); column order does not change the row.
+    const persist = (options?.persist ?? []).filter(isColumn);
+    const uniqueFields = [...new Set([...this.rootPrimaryKeys(), ...persist, ...columns])];
     return uniqueFields.map(field => `entity.${field}`);
+  }
+
+  /** Root columns a read selects by default (TypeORM skips select: false ones), by property path. */
+  protected selectableColumns(): string[] {
+    try {
+      return this.repository.metadata.columns
+        .filter(c => c.isSelect !== false)
+        .map(c => c.propertyPath ?? c.propertyName);
+    } catch {
+      return [];
+    }
   }
 
   /**

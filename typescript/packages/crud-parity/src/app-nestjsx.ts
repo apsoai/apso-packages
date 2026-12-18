@@ -9,11 +9,17 @@ import { TypeOrmCrudService } from '@nestjsx/crud-typeorm';
 import { ALL_ENTITIES, Author, Comment, Post, Review } from './entities';
 import {
   AUTHOR_CRUD_QUERY,
+  CACHED_POST_QUERY,
   COMMENT_CRUD_QUERY,
+  EXCLUDED_AUTHOR_QUERY,
+  NESTED_POST_PARAMS,
+  OVERRIDE_ROUTES,
   POST_CRUD_QUERY,
   REVIEW_CRUD_QUERY,
   SCOPED_AUTH,
   SECURE_ROUTES,
+  SHALLOW_AUTHOR_QUERY,
+  SHALLOW_ROUTES,
 } from './crud-config';
 import { HeaderGuard } from './auth';
 
@@ -102,6 +108,55 @@ export class NxScopedPostController {
   constructor(public service: NxPostService) {}
 }
 
+@Crud({
+  model: { type: Author },
+  query: EXCLUDED_AUTHOR_QUERY,
+})
+@Controller('excluded-authors')
+export class NxExcludedAuthorController {
+  constructor(public service: NxAuthorService) {}
+}
+
+@Crud({
+  model: { type: Post },
+  query: CACHED_POST_QUERY,
+})
+@Controller('cached-posts')
+export class NxCachedPostController {
+  constructor(public service: NxPostService) {}
+}
+
+@Crud({
+  model: { type: Post },
+  query: POST_CRUD_QUERY,
+  params: NESTED_POST_PARAMS,
+})
+@Controller('authors/:authorId/posts')
+export class NxAuthorPostController {
+  constructor(public service: NxPostService) {}
+}
+
+@Crud({
+  model: { type: Post },
+  query: POST_CRUD_QUERY,
+  params: NESTED_POST_PARAMS,
+  routes: OVERRIDE_ROUTES,
+})
+@Controller('override-authors/:authorId/posts')
+export class NxOverrideAuthorPostController {
+  constructor(public service: NxPostService) {}
+}
+
+@Crud({
+  model: { type: Author },
+  query: SHALLOW_AUTHOR_QUERY,
+  routes: SHALLOW_ROUTES,
+})
+@Controller('shallow-authors')
+export class NxShallowAuthorController {
+  constructor(public service: NxAuthorService) {}
+}
+
 export function buildNestjsxModule(dataSourceFactory: () => Promise<DataSource>) {
   @Module({
     imports: [
@@ -118,6 +173,11 @@ export function buildNestjsxModule(dataSourceFactory: () => Promise<DataSource>)
       NxReviewController,
       NxSecurePostController,
       NxScopedPostController,
+      NxExcludedAuthorController,
+      NxCachedPostController,
+      NxAuthorPostController,
+      NxOverrideAuthorPostController,
+      NxShallowAuthorController,
     ],
     providers: [NxPostService, NxCommentService, NxAuthorService, NxReviewService, HeaderGuard],
   })

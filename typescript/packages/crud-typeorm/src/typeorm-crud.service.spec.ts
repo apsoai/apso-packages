@@ -975,4 +975,182 @@ describe('TypeOrmCrudService', () => {
       expect(take.returning).not.toHaveBeenCalled();
     });
   });
+  describe('@Crud options from #106', () => {
+    const columns = ['id', 'name', 'email', 'active', 'secret', 'authorId'].map(propertyName => ({
+      propertyName,
+      propertyPath: propertyName,
+      databaseName: propertyName,
+      isSelect: propertyName !== 'secret',
+    }));
+    const qb = (): any => ({
+      ...(mockQueryBuilder as any),
+      cache: jest.fn().mockReturnThis(),
+      getMany: jest.fn().mockResolvedValue([]),
+      getManyAndCount: jest.fn().mockResolvedValue([[], 0]),
+      getOne: jest.fn().mockResolvedValue({ id: 1 }),
+    });
+    let builder: any;
+    let manager: { createQueryBuilder: jest.Mock; save: jest.Mock };
+    const repo = {
+      ...mockRepository,
+      metadata: {
+        name: 'Post',
+        columns,
+        primaryColumns: [{ propertyName: 'id', isGenerated: true }],
+        relations: [{ propertyName: 'author', joinColumns: [{ propertyName: 'authorId' }], isManyToOne: true }],
+        findColumnWithPropertyName: () => undefined,
+      },
+    } as unknown as Repository<TestEntity>;
+    const req = (parsed: Partial<ParsedRequest['parsed']> = {}, options: ParsedRequest['options'] = {}, query: any = {}): ParsedRequest => ({
+      query,
+      options,
+      parsed: {
+        fields: [],
+        paramsFilter: [],
+        search: {},
+        filter: [],
+        or: [],
+        join: [],
+        sort: [],
+        limit: 20,
+        offset: 0,
+        page: 1,
+        cache: undefined as unknown as number,
+        ...parsed,
+      },
+    });
+    let svc: TypeOrmCrudService<TestEntity>;
+
+    beforeEach(() => {
+      builder = qb();
+      (repo as any).createQueryBuilder = jest.fn(() => builder);
+      (repo as any).create = jest.fn((e: unknown) => e);
+      (repo as any).save = jest.fn(async (e: unknown) => e);
+      manager = { createQueryBuilder: jest.fn(() => builder), save: jest.fn(async (_t: unknown, e: unknown) => e) };
+      (repo as any).manager = { transaction: (work: (m: unknown) => Promise<unknown>) => work(manager) };
+      svc = new TypeOrmCrudService(repo, {});
+    });
+
+    const select = (parsed: Partial<ParsedRequest['parsed']>, query: any) =>
+      (svc as any).getSelect(req(parsed).parsed, query);
+
+    it('[106.1] selects every column but the excluded ones when fields is empty, and never a select: false column', async () => {
+      expect(select({}, { exclude: ['email'] })).toEqual(['entity.id', 'entity.name', 'entity.active', 'entity.authorId']);
+      await svc.getMany(req({}, { query: { exclude: ['email'] } }));
+      expect(builder.select).toHaveBeenCalledWith(['entity.id', 'entity.name', 'entity.active', 'entity.authorId']);
+    });
+
+    it('[106.1] selects nothing explicitly when no fields, exclude or persist are set', async () => {
+      await svc.getMany(req());
+      expect(builder.select).not.toHaveBeenCalled();
+    });
+
+    it('[106.2] drops an excluded column the request names in fields', () => {
+      expect(select({ fields: ['name', 'email'] }, { exclude: ['email'] })).toEqual(['entity.id', 'entity.name']);
+      expect(select({ fields: ['email'] }, { exclude: ['email'], persist: ['active'] })).toEqual(['entity.id', 'entity.active']);
+    });
+
+    it('[106.3] adds persisted columns and the primary key, once each', () => {
+      expect(select({ fields: ['name', 'active', 'id'] }, { persist: ['active'] })).toEqual(['entity.id', 'entity.active', 'entity.name']);
+      // persist and the primary key are added after exclude, as in nestjsx.
+      expect(select({ fields: ['name'] }, { exclude: ['active', 'id'], persist: ['active'] })).toEqual(['entity.id', 'entity.active', 'entity.name']);
+    });
+
+    it('[106.4] caches list reads for query.cache milliseconds, paginated or not', async () => {
+      await svc.getMany(req({}, { query: { cache: 60000 } }));
+      expect(builder.cache).toHaveBeenCalledWith(60000);
+      builder.cache.mockClear();
+      await svc.getMany(req({ page: 1 }, { query: { cache: 60000 } }, { page: 1 }));
+      expect(builder.cache).toHaveBeenCalledWith(60000);
+      expect(builder.getManyAndCount).toHaveBeenCalled();
+    });
+
+    it('[106.4] uses TypeORM\'s default duration for query.cache true, and does not cache without query.cache', async () => {
+      await svc.getMany(req({}, { query: { cache: true } }));
+      expect(builder.cache).toHaveBeenCalledWith(true);
+      builder.cache.mockClear();
+      await svc.getMany(req());
+      await svc.getOne(req());
+      expect(builder.cache).not.toHaveBeenCalled();
+    });
+
+    it('[106.10] caches single-row reads for query.cache milliseconds', async () => {
+      await svc.getOne(req({}, { query: { cache: 60000 } }));
+      expect(builder.cache).toHaveBeenCalledWith(60000);
+    });
+
+    it('[106.5] turns the cache off for a request that sends cache=0', async () => {
+      await svc.getMany(req({ cache: 0 }, { query: { cache: 60000 } }));
+      await svc.getOne(req({ cache: 0 }, { query: { cache: 60000 } }));
+      expect(builder.cache.mock.calls).toEqual([[false], [false]]);
+    });
+
+    const nested = (authPersist?: Record<string, unknown>) =>
+      req({
+        paramsFilter: [
+          { field: 'authorId', operator: '$eq', value: 1 },
+          { field: 'id', operator: '$eq', value: 5 },
+        ],
+        authPersist,
+      });
+    const withRoutes = (r: ParsedRequest, routes: any): ParsedRequest => ({ ...r, options: { ...r.options, routes } });
+    const existing = { id: 5, name: 'Old', authorId: 1, active: true };
+
+    it('[106.6] PATCH and PUT keep route values over the body, and drop a relation that names a route column', async () => {
+      builder.getOne.mockResolvedValue({ ...existing });
+      await svc.updateOne(nested(), { authorId: 2, author: { id: 2 }, name: 'New' } as any);
+      expect(manager.save.mock.calls[0][1]).toEqual({ id: 5, name: 'New', authorId: 1, active: true });
+
+      await svc.replaceOne(nested(), { authorId: 2, author: { id: 2 }, name: 'New', id: 9 } as any);
+      expect((repo.save as jest.Mock).mock.calls[0][0]).toEqual({ name: 'New', authorId: 1, id: 5 });
+    });
+
+    it('[106.6] auth.persist still wins over the route value', async () => {
+      builder.getOne.mockResolvedValue({ ...existing });
+      await svc.updateOne(nested({ authorId: 7 }), { authorId: 2 } as any);
+      expect(manager.save.mock.calls[0][1]).toMatchObject({ authorId: 7 });
+    });
+
+    it('[106.7] with allowParamsOverride the body wins over route values, never over the primary key', async () => {
+      const routes = { updateOneBase: { allowParamsOverride: true }, replaceOneBase: { allowParamsOverride: true } };
+      builder.getOne.mockResolvedValue({ ...existing });
+      await svc.updateOne(withRoutes(nested(), routes), { authorId: 2, id: 3 } as any);
+      expect(manager.save.mock.calls[0][1]).toEqual({ ...existing, authorId: 2 });
+
+      await svc.replaceOne(withRoutes(nested(), routes), { authorId: 3, id: 3, name: 'Put' } as any);
+      expect((repo.save as jest.Mock).mock.calls[0][0]).toEqual({ authorId: 3, name: 'Put', id: 5 });
+      // Route values fill fields the body leaves out.
+      await svc.replaceOne(withRoutes(nested(), routes), { name: 'Put' } as any);
+      expect((repo.save as jest.Mock).mock.calls[1][0]).toEqual({ authorId: 1, name: 'Put', id: 5 });
+    });
+
+    it('[106.9] answers a mutation with only the columns a read returns, keeping the entity prototype', async () => {
+      const options = { query: { exclude: ['email'] } };
+      class Row { constructor(values: object) { Object.assign(this, values); } }
+      (repo as any).create = jest.fn((e: object) => new Row(e));
+      const created: any = await svc.createOne(req({}, options), { name: 'B', email: 'b@x', active: true, secret: 's', notAColumn: 1, author: { id: 1 } } as any);
+      expect(created).toBeInstanceOf(Row);
+      expect({ ...created }).toEqual({ name: 'B', active: true, author: { id: 1 } });
+
+      builder.getOne.mockResolvedValue({ id: 1, name: 'A', email: 'a@x', active: true });
+      expect(await svc.updateOne(req({ paramsFilter: [{ field: 'id', operator: '$eq', value: 1 }] }, options), { name: 'C' } as any)).toEqual({ id: 1, name: 'C', active: true });
+      expect(await svc.replaceOne(req({ paramsFilter: [{ field: 'id', operator: '$eq', value: 1 }] }, options), { name: 'D', email: 'd@x' } as any)).toEqual({ id: 1, name: 'D' });
+    });
+
+    it('[106.9] narrows a mutation response to ?fields=, as the nestjsx re-read does', async () => {
+      const saved = await svc.createOne(req({ fields: ['name'] }), { name: 'B', email: 'b@x', active: true } as any);
+      expect(saved).toEqual({ name: 'B' });
+    });
+
+    it('[106.8] with returnShallow answers with the saved row as written', async () => {
+      const routes = { createOneBase: { returnShallow: true }, updateOneBase: { returnShallow: true }, replaceOneBase: { returnShallow: true } };
+      const options = { query: { exclude: ['email'] }, routes };
+      const body = { name: 'B', email: 'b@x', active: true };
+      expect(await svc.createOne(req({}, options), { ...body } as any)).toEqual(body);
+      builder.getOne.mockResolvedValue({ id: 1, name: 'A', email: 'a@x', active: true });
+      const one = req({ paramsFilter: [{ field: 'id', operator: '$eq', value: 1 }] }, options);
+      expect(await svc.updateOne(one, { age: 3 } as any)).toEqual({ id: 1, name: 'A', email: 'a@x', active: true, age: 3 });
+      expect(await svc.replaceOne(one, { ...body } as any)).toEqual({ ...body, id: 1 });
+    });
+  });
 });

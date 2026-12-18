@@ -242,6 +242,21 @@ export interface RouteOptions {
    * Override filters
    */
   filters?: any[];
+
+  /**
+   * updateOneBase and replaceOneBase: let a body value replace a route
+   * parameter's value (`authorId` on PATCH /authors/1/posts/1). Off by
+   * default, so the row keeps the value the route names. The primary key is
+   * never taken from the body.
+   */
+  allowParamsOverride?: boolean;
+
+  /**
+   * createOneBase, updateOneBase and replaceOneBase: answer with the saved row
+   * as written. Off by default, so the response holds only the columns a read
+   * would return (`query.exclude` columns are left out).
+   */
+  returnShallow?: boolean;
 }
 
 /**

@@ -81,7 +81,8 @@ export interface CrudServiceOptions {
     alwaysPaginate?: boolean;
     limit?: number;
     maxLimit?: number;
-    cache?: number;
+    /** Milliseconds to cache reads for, or true for TypeORM's default. */
+    cache?: number | boolean;
     /**
      * Join allowlist keyed by join path (nestjsx-compatible). A requested
      * join not present here is skipped; entries may set eager, required,

@@ -20,11 +20,17 @@ import { TypeOrmCrudService } from '@apso/crud-typeorm';
 import { ALL_ENTITIES, Author, Comment, Post, Review } from './entities';
 import {
   AUTHOR_CRUD_QUERY,
+  CACHED_POST_QUERY,
   COMMENT_CRUD_QUERY,
+  EXCLUDED_AUTHOR_QUERY,
+  NESTED_POST_PARAMS,
+  OVERRIDE_ROUTES,
   POST_CRUD_QUERY,
   REVIEW_CRUD_QUERY,
   SCOPED_AUTH,
   SECURE_ROUTES,
+  SHALLOW_AUTHOR_QUERY,
+  SHALLOW_ROUTES,
 } from './crud-config';
 import { HeaderGuard } from './auth';
 
@@ -113,6 +119,55 @@ export class ApScopedPostController {
   constructor(public service: ApPostService) {}
 }
 
+@Crud({
+  model: { type: Author },
+  query: EXCLUDED_AUTHOR_QUERY,
+})
+@Controller('excluded-authors')
+export class ApExcludedAuthorController {
+  constructor(public service: ApAuthorService) {}
+}
+
+@Crud({
+  model: { type: Post },
+  query: CACHED_POST_QUERY,
+})
+@Controller('cached-posts')
+export class ApCachedPostController {
+  constructor(public service: ApPostService) {}
+}
+
+@Crud({
+  model: { type: Post },
+  query: POST_CRUD_QUERY,
+  params: NESTED_POST_PARAMS,
+})
+@Controller('authors/:authorId/posts')
+export class ApAuthorPostController {
+  constructor(public service: ApPostService) {}
+}
+
+@Crud({
+  model: { type: Post },
+  query: POST_CRUD_QUERY,
+  params: NESTED_POST_PARAMS,
+  routes: OVERRIDE_ROUTES,
+})
+@Controller('override-authors/:authorId/posts')
+export class ApOverrideAuthorPostController {
+  constructor(public service: ApPostService) {}
+}
+
+@Crud({
+  model: { type: Author },
+  query: SHALLOW_AUTHOR_QUERY,
+  routes: SHALLOW_ROUTES,
+})
+@Controller('shallow-authors')
+export class ApShallowAuthorController {
+  constructor(public service: ApAuthorService) {}
+}
+
 export function buildApsoModule(dataSourceFactory: () => Promise<DataSource>) {
   @Module({
     imports: [
@@ -129,6 +184,11 @@ export function buildApsoModule(dataSourceFactory: () => Promise<DataSource>) {
       ApReviewController,
       ApSecurePostController,
       ApScopedPostController,
+      ApExcludedAuthorController,
+      ApCachedPostController,
+      ApAuthorPostController,
+      ApOverrideAuthorPostController,
+      ApShallowAuthorController,
     ],
     providers: [ApPostService, ApCommentService, ApAuthorService, ApReviewService, HeaderGuard],
   })

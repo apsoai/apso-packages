@@ -3,6 +3,10 @@ import { PostgrestRequestParser } from './postgrest-parser';
 const p = new PostgrestRequestParser();
 
 describe('PostgrestRequestParser', () => {
+  it('[106.4] leaves cache undefined, so the controller query.cache applies', () => {
+    expect(p.parse({ select: 'id' }).parsed.cache).toBeUndefined();
+  });
+
   describe('select', () => {
     it('parses plain columns into fields', () => {
       expect(p.parse({ select: 'id,name,age' }).parsed.fields).toEqual(['id', 'name', 'age']);

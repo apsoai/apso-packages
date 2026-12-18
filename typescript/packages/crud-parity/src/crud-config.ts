@@ -42,6 +42,46 @@ export const REVIEW_CRUD_QUERY = {
   },
 };
 
+/**
+ * #106: query.exclude hides a column from every read and from mutation
+ * responses; query.persist always selects a column, even when ?fields= does
+ * not name it.
+ */
+export const EXCLUDED_AUTHOR_QUERY = {
+  exclude: ['email'],
+  persist: ['active'],
+  join: {
+    profile: { eager: false },
+  },
+};
+
+/** #106: query.cache caches list and single-row reads for 60 s. */
+export const CACHED_POST_QUERY = { ...POST_CRUD_QUERY, cache: 60000 };
+
+/** #106: a nested route, /authors/:authorId/posts/:id. */
+export const NESTED_POST_PARAMS = {
+  authorId: { field: 'authorId', type: 'number' as const },
+  id: { field: 'id', type: 'number' as const, primary: true },
+};
+
+/** #106: the body may change a route parameter on PATCH and PUT. */
+export const OVERRIDE_ROUTES = {
+  updateOneBase: { allowParamsOverride: true },
+  replaceOneBase: { allowParamsOverride: true },
+};
+
+/** #106: mutations answer with the saved row, without a second read. */
+export const SHALLOW_ROUTES = {
+  createOneBase: { returnShallow: true },
+  updateOneBase: { returnShallow: true },
+  replaceOneBase: { returnShallow: true },
+};
+
+/** #106: the excluded column of the shallow-authors controller. */
+export const SHALLOW_AUTHOR_QUERY = {
+  exclude: ['email'],
+};
+
 /** Route surface restriction parity for the secure controller. */
 export const SECURE_ROUTES = {
   exclude: ['deleteOneBase', 'createManyBase'] as any,

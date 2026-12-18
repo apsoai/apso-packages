@@ -9,7 +9,15 @@ import { PGliteDriver, getPGliteInstance } from 'typeorm-pglite';
 import { ALL_ENTITIES } from './entities';
 import { seed } from './seed';
 
-export async function createSeededDataSource(schema: string): Promise<DataSource> {
+/**
+ * `extra` is merged over the base options, so a spec can turn on TypeORM's
+ * query result cache (`{ cache: true }`). synchronize stays on, which also
+ * creates the cache table.
+ */
+export async function createSeededDataSource(
+  schema: string,
+  extra: Record<string, unknown> = {},
+): Promise<DataSource> {
   const pg = await getPGliteInstance();
   await pg.exec(`CREATE SCHEMA IF NOT EXISTS "${schema}"`);
 
@@ -20,6 +28,7 @@ export async function createSeededDataSource(schema: string): Promise<DataSource
     entities: ALL_ENTITIES,
     synchronize: true,
     logging: false,
+    ...extra,
   } as any);
   await ds.initialize();
   await seed(ds, schema);
