@@ -683,3 +683,192 @@ describe("appendOnly entities", () => {
     expect(withRule(schema, "APPEND_ONLY_UPDATED_AT")).toEqual([]);
   });
 });
+
+describe("CHECK_UNKNOWN_COLUMN", () => {
+  const withRule = (schema: Schema, id = "CHECK_UNKNOWN_COLUMN") => lintSchema(schema).issues.filter((i) => i.rule === id);
+  const date = (name: string, nullable = false): SchemaField => ({ name, type: "date", ...(nullable ? { nullable } : {}) });
+  const stay = (checks: unknown, fields: SchemaField[] = [date("start_date"), date("end_date", true)], extra: Record<string, unknown> = {}): Schema => ({
+    entities: [{ name: "Stay", created_at: true, updated_at: true, fields, checks, ...extra } as SchemaEntity],
+    relationships: [],
+  });
+
+  test("[126.1] reports no issue when every column in a check expression exists on the entity", () => {
+    const schema = stay([{ name: "stay_end_after_start", expression: "end_date IS NULL OR end_date >= start_date" }]);
+    expect(withRule(schema)).toEqual([]);
+  });
+
+  test("[126.2] reports an error when a check expression names a column the entity does not have", () => {
+    const schema = stay([{ name: "stay_end_after_start", expression: "end_date >= begin_date AND begin_date IS NOT NULL" }]);
+    const found = withRule(schema);
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ entity: "Stay", severity: "error", field: "begin_date" });
+    for (const text of ["Stay", "stay_end_after_start", "begin_date"]) expect(found[0].message).toContain(text);
+  });
+
+  test("[126.3] ignores string literals, type casts, SQL keywords and function names in a check expression", () => {
+    const expressions = [
+      "(grant_type = 'facility') = (revoked_at IS NOT NULL)",
+      "lower(code) <> 'missing_column' AND code <> 'it''s' AND code <> E'it\\'s ghost'",
+      "code <> $$ghost$$ AND code <> $tag$ghost$tag$ /* ghost /* nested */ ghost */ AND active -- ghost",
+      "code::varchar(40) IS DISTINCT FROM CAST(grant_type AS text) AND code::pg_catalog.text <> ''",
+      "revoked_at::timestamp(3) without time zone > timestamp with time zone '2020-01-01'",
+      "revoked_at AT TIME ZONE 'UTC' > now() OR EXTRACT(YEAR FROM revoked_at) > 2000",
+      "pg_catalog.lower (code) COLLATE \"C\" <> 'x' AND char_length(code) BETWEEN 1 AND 120",
+      "grant_type IN ('facility', 'org') AND NOT active IS UNKNOWN AND 1.5e-3 > 0",
+      "revoked_at AT TIME ZONE code > now() AND revoked_at AT TIME ZONE ('UTC') > now()",
+    ];
+    const schema: Schema = {
+      entities: [
+        {
+          name: "Grant",
+          created_at: true,
+          updated_at: true,
+          fields: [
+            { name: "grant_type", type: "text" },
+            { name: "code", type: "text" },
+            { name: "active", type: "boolean" },
+            { name: "revoked_at", type: "timestamptz", nullable: true },
+          ],
+          checks: expressions.map((expression, i) => ({ name: "grant_ck_" + (i + 1), expression })),
+        },
+      ],
+      relationships: [],
+    };
+    expect(withRule(schema)).toEqual([]);
+  });
+
+  const stayFacility = (checks: unknown, extraRels: Schema["relationships"] = []): Schema => ({
+    entities: [
+      { name: "Stay", created_at: true, updated_at: true, fields: [date("start_date")], checks } as SchemaEntity,
+      { name: "Facility", created_at: true, updated_at: true, fields: [{ name: "label", type: "text" }] },
+      { name: "Bed", created_at: true, updated_at: true, fields: [{ name: "label", type: "text" }] },
+    ],
+    relationships: [
+      { from: "Stay", to: "Facility", type: "ManyToOne", to_name: "dischargeFacility", nullable: true, joinColumnName: "discharge_facility_id" },
+      ...(extraRels || []),
+    ],
+  });
+
+  test("[126.4] accepts a relationship key column in a check expression", () => {
+    const schema = stayFacility(
+      [{ name: "stay_keys", expression: '"facilityId" IS NOT NULL AND discharge_facility_id IS DISTINCT FROM "facilityId" AND "bedId" IS NOT NULL' }],
+      [
+        { from: "Stay", to: "Facility", type: "ManyToOne" },
+        { from: "Stay", to: "Bed", type: "OneToOne" },
+      ]
+    );
+    expect(withRule(schema)).toEqual([]);
+  });
+
+  test("[126.5] accepts the primary key, created_at and updated_at in a check expression", () => {
+    const schema = stay([{ name: "stay_times", expression: "id IS NOT NULL AND updated_at >= created_at" }]);
+    expect(withRule(schema)).toEqual([]);
+  });
+
+  test("[126.6] names the check by its position when the check has no name", () => {
+    const schema = stay([
+      { name: "stay_end_after_start", expression: "end_date >= start_date" },
+      { expression: "ghost > 0" },
+      { name: "", expression: "phantom > 0" },
+    ]);
+    const found = withRule(schema);
+    expect(found).toHaveLength(2);
+    expect(found.map((i) => i.entity)).toEqual(["Stay", "Stay"]);
+    expect(found[0].field).toBe("ghost");
+    expect(found[0].message).toContain("check #2");
+    expect(found[1].field).toBe("phantom");
+    expect(found[1].message).toContain("check #3");
+    for (const issue of found) expect(issue.message).not.toContain("undefined");
+  });
+
+  test("[126.7] reports an unquoted camelCase column that Postgres folds to lower case", () => {
+    const schema = stay([{ name: "stay_order", expression: '"endDate" >= startDate' }], [date("startDate"), date("endDate", true)]);
+    const found = withRule(schema);
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ entity: "Stay", field: "startDate" });
+    expect(found[0].message).toContain("startdate");
+    expect(found[0].message).toContain('Write it as "startDate" in double quotes');
+  });
+
+  test("[126.8] reports a relationship property name that is not a column", () => {
+    const schema: Schema = {
+      entities: [
+        { name: "Order", created_at: true, updated_at: true, fields: [{ name: "label", type: "text" }], checks: [{ name: "order_customer", expression: "customer IS NOT NULL" }] },
+        { name: "Customer", created_at: true, updated_at: true, fields: [{ name: "label", type: "text" }] },
+      ],
+      relationships: [{ from: "Order", to: "Customer", type: "ManyToOne" }],
+    };
+    const found = withRule(schema);
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ entity: "Order", field: "customer" });
+  });
+
+  test("[126.9] offers no automatic fix for the new rule", () => {
+    const schema = stay([{ name: "stay_ck", expression: "begin_date IS NOT NULL" }], [date("start_date")]);
+    expect(withRule(schema).map((i) => i.fixable)).toEqual([false]);
+    const { schema: fixed, applied } = fixSchema(schema);
+    expect(fixed.entities[0].checks).toEqual([{ name: "stay_ck", expression: "begin_date IS NOT NULL" }]);
+    expect(applied.filter((i) => i.rule === "CHECK_UNKNOWN_COLUMN")).toEqual([]);
+  });
+
+  test("[126.10] skips a malformed checks list without an error", () => {
+    const first = stay("end_date > start_date");
+    const second = stay([{ name: "no_expression" }, { name: "number", expression: 42 }, null]);
+    for (const schema of [first, second]) {
+      expect(() => lintSchema(schema)).not.toThrow();
+      expect(withRule(schema)).toEqual([]);
+    }
+  });
+
+  test("[126.11] reports created_at and updated_at when the entity does not create them", () => {
+    const schema: Schema = {
+      entities: [{ name: "Stay", fields: [date("start_date")], checks: [{ name: "stay_times", expression: "updated_at >= created_at" }] }],
+      relationships: [],
+    };
+    const found = withRule(schema);
+    expect(found).toHaveLength(2);
+    expect(found.map((i) => [i.entity, i.field])).toEqual([["Stay", "updated_at"], ["Stay", "created_at"]]);
+  });
+
+  test("[126.12] reports id when a field is the primary key", () => {
+    const schema = stay([{ name: "stay_id", expression: "id IS NOT NULL AND code <> ''" }], [{ name: "code", type: "text", primary: true }]);
+    const found = withRule(schema);
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ entity: "Stay", field: "id" });
+  });
+
+  test("[126.13] reports the default foreign key name when joinColumnName replaces it", () => {
+    const schema = stayFacility([{ name: "stay_discharge", expression: '"dischargeFacilityId" IS NOT NULL' }]);
+    const found = withRule(schema);
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ entity: "Stay", field: "dischargeFacilityId" });
+  });
+
+  test("[126.14] reports each missing column once in each check, in the order it occurs", () => {
+    const schema = stay(
+      [
+        { name: "first_ck", expression: "ghost_b > 0 AND ghost_a > 0 AND ghost_b < 9" },
+        { name: "second_ck", expression: "ghost_b > 1" },
+      ],
+      [date("start_date")]
+    );
+    const found = withRule(schema);
+    expect(found).toHaveLength(3);
+    expect(found.map((i) => i.entity)).toEqual(["Stay", "Stay", "Stay"]);
+    expect(found.map((i) => i.field)).toEqual(["ghost_b", "ghost_a", "ghost_b"]);
+    expect(found[2].message).toContain("second_ck");
+  });
+
+  test("[126.15] reports a column of another entity and a quoted keyword column", () => {
+    const schema: Schema = {
+      entities: [
+        { name: "Stay", created_at: true, updated_at: true, fields: [date("start_date")], checks: [{ name: "stay_other", expression: 'capacity > 0 AND "order" > 0' }] },
+        { name: "Facility", created_at: true, updated_at: true, fields: [{ name: "capacity", type: "integer" }] },
+      ],
+      relationships: [],
+    };
+    const found = withRule(schema);
+    expect(found).toHaveLength(2);
+    expect(found.map((i) => [i.entity, i.field])).toEqual([["Stay", "capacity"], ["Stay", "order"]]);
+  });
+});
