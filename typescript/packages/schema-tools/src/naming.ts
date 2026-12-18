@@ -123,9 +123,15 @@ export function joinColumnNames(schema: Schema): Map<string, Set<string>> {
 }
 
 /**
- * Properties the CLI generates per entity, deduped the way
- * getRelationshipForTemplate does (by other entity + reference name), plus any
- * property that two different relationships both generate on one entity.
+ * Properties the CLI generates per entity, deduped by other entity + reference
+ * name the way getRelationshipForTemplate keys them, plus any property that two
+ * different relationships both generate on one entity.
+ *
+ * One side is kept per key. A ManyToOne side (declared or implied) replaces an
+ * implied OneToMany inverse that already holds its key, in the inverse's
+ * position, so `User ManyToOne Workspace` keeps its `workspaceId` column even
+ * when `Workspace ManyToOne User` is declared first. Every other collision
+ * keeps the first side. The CLI does not apply this rule yet (apsoai/cli#177).
  */
 export function relationshipProperties(schema: Schema): {
   props: Map<string, Map<string, GeneratedProperty>>;
@@ -133,11 +139,14 @@ export function relationshipProperties(schema: Schema): {
 } {
   const props = new Map<string, Map<string, GeneratedProperty>>();
   const clashes: { entity: string; first: GeneratedProperty; second: GeneratedProperty }[] = [];
-  const seenKeys = new Set<string>();
+  const chosen = new Map<string, RelationshipSide>();
   for (const side of relationshipSides(schema)) {
     const key = `${side.entity}|${side.other}:${side.ref}`;
-    if (seenKeys.has(key)) continue;
-    seenKeys.add(key);
+    const stored = chosen.get(key);
+    if (!stored) chosen.set(key, side);
+    else if (!stored.isFrom && stored.type === "OneToMany" && side.type === "ManyToOne") chosen.set(key, side);
+  }
+  for (const side of chosen.values()) {
     const plural = side.type === "OneToMany" || side.type === "ManyToMany";
     const relation = camelCase(plural ? pluralize(side.ref) : side.ref);
     const generated: GeneratedProperty[] = [{ name: relation, foreignKey: false, side }];

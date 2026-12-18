@@ -510,3 +510,91 @@ describe("index and unique coverage", () => {
     expect(issue(schema, "INDEX_UNKNOWN_FIELD")).toBeDefined();
   });
 });
+
+describe("ManyToOne over implied inverse (#111)", () => {
+  type Rel = NonNullable<Schema["relationships"]>[number];
+  const pointer = (extra: Partial<Rel> = {}): Rel => ({ from: "Workspace", to: "User", type: "ManyToOne", to_name: "owner", nullable: true, ...extra });
+  const backRef: Rel = { from: "User", to: "Workspace", type: "ManyToOne" };
+  const schemaOf = (user: Partial<SchemaEntity>, relationships: Rel[], workspace: Partial<SchemaEntity> = {}): Schema => ({
+    entities: [{ ...entity("Workspace"), ...workspace }, { ...entity("User"), ...user }],
+    relationships,
+  });
+  const withRule = (schema: Schema, rule: string) => lintSchema(schema).issues.filter((i) => i.rule === rule);
+  const sortedIssues = (schema: Schema) =>
+    lintSchema(schema).issues.map((i) => `${i.rule}|${i.entity ?? ""}|${i.field ?? ""}`).sort();
+
+  test("[111.1] accepts an index on the back reference's foreign key when the pointer is declared first", () => {
+    const schema = schemaOf({ indexes: [{ fields: ["workspaceId"] }] }, [pointer(), backRef]);
+    expect(withRule(schema, "INDEX_UNKNOWN_FIELD")).toEqual([]);
+  });
+
+  test("[111.2] accepts an index on the back reference's foreign key when the back reference is declared first", () => {
+    const schema = schemaOf({ indexes: [{ fields: ["workspaceId"] }] }, [backRef, pointer()]);
+    expect(withRule(schema, "INDEX_UNKNOWN_FIELD")).toEqual([]);
+  });
+
+  test("[111.3] accepts a unique on the back reference's foreign key when the pointer is declared first", () => {
+    const schema = schemaOf(
+      { fields: [{ name: "email", type: "text" }], uniques: [{ fields: ["workspaceId", "email"] }] },
+      [pointer(), backRef],
+    );
+    expect(withRule(schema, "INDEX_UNKNOWN_FIELD")).toEqual([]);
+  });
+
+  test("[111.4] reports INDEX_UNKNOWN_FIELD for an index on a column no relationship creates", () => {
+    const schema = schemaOf({ indexes: [{ fields: ["ghostId"] }] }, [pointer(), backRef]);
+    const found = withRule(schema, "INDEX_UNKNOWN_FIELD").filter((i) => i.entity === "User");
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ severity: "error", field: "ghostId" });
+  });
+
+  test("[111.5] reports no field collision with the dropped implied inverse's property", () => {
+    const user = { fields: [{ name: "workspaces", type: "text" }] };
+    expect(withRule(schemaOf(user, [pointer(), backRef]), "FIELD_RELATIONSHIP_COLLISION")).toEqual([]);
+    expect(withRule(schemaOf(user, [backRef, pointer()]), "FIELD_RELATIONSHIP_COLLISION")).toEqual([]);
+  });
+
+  test("[111.6] keeps the lint result unchanged when the pointer sets bi_directional to false", () => {
+    const user = { indexes: [{ fields: ["workspaceId"] }] };
+    const pointerFirst = schemaOf(user, [pointer({ bi_directional: false }), backRef]);
+    const backRefFirst = schemaOf(user, [backRef, pointer({ bi_directional: false })]);
+    expect(withRule(pointerFirst, "INDEX_UNKNOWN_FIELD")).toEqual([]);
+    expect(sortedIssues(pointerFirst)).toEqual(sortedIssues(backRefFirst));
+  });
+
+  test("[111.7] warns that the back reference's foreign key has no index when the pointer is declared first", () => {
+    const found = withRule(schemaOf({}, [pointer(), backRef]), "FOREIGN_KEY_NOT_INDEXED").filter((i) => i.entity === "User");
+    expect(found).toHaveLength(1);
+    expect(found[0].message).toContain("workspaceId");
+  });
+
+  test("[111.8] reports no relationship clash between the dropped inverse and another relationship's property", () => {
+    const manyToMany: Rel = { from: "User", to: "Workspace", type: "ManyToMany", to_name: "workspaces" };
+    expect(withRule(schemaOf({}, [pointer(), backRef, manyToMany]), "RELATIONSHIP_PROPERTY_CLASH")).toEqual([]);
+    expect(withRule(schemaOf({}, [backRef, pointer(), manyToMany]), "RELATIONSHIP_PROPERTY_CLASH")).toEqual([]);
+  });
+
+  test("[111.9] reports a field that collides with the kept ManyToOne's relation property when the pointer is declared first", () => {
+    const schema = schemaOf({ fields: [{ name: "workspace", type: "text" }] }, [pointer(), backRef]);
+    const found = withRule(schema, "FIELD_RELATIONSHIP_COLLISION").filter((i) => i.entity === "User");
+    expect(found).toHaveLength(1);
+    expect(found[0].field).toBe("workspace");
+  });
+
+  test("[111.10] accepts indexes on both foreign keys when neither ManyToOne sets to_name", () => {
+    const schema = schemaOf(
+      { indexes: [{ fields: ["workspaceId"] }] },
+      [{ from: "Workspace", to: "User", type: "ManyToOne", nullable: true }, backRef],
+      { indexes: [{ fields: ["userId"] }] },
+    );
+    expect(withRule(schema, "INDEX_UNKNOWN_FIELD")).toEqual([]);
+  });
+
+  test("[111.11] covers the pointer-first back reference in the codegen naming fixtures", () => {
+    const c = namingCases.cases.find((x) => x.name === "ManyToOne back reference declared after a named pointer keeps its foreign key");
+    expect(c).toBeDefined();
+    expect(c!.error).toBeNull();
+    expect(c!.schema.relationships).toEqual([pointer(), backRef]);
+    expect(errors(c!.schema as unknown as Schema)).toEqual([]);
+  });
+});
