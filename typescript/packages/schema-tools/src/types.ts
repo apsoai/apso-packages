@@ -31,6 +31,13 @@ export interface SchemaUnique {
   name?: string;
 }
 
+/** A table CHECK constraint. The CLI writes CHECK (<expression>) without change. */
+export interface SchemaCheck {
+  expression: string;
+  name?: string;
+  validate?: boolean;
+}
+
 export interface SchemaEntity {
   name: string;
   /** Explicit table name; defaults to the snake_cased entity name. */
@@ -45,6 +52,8 @@ export interface SchemaEntity {
    * no updated_at. Only the boolean true turns this on.
    */
   appendOnly?: boolean;
+  /** CHECK constraints on the entity's table, written in Postgres SQL. */
+  checks?: SchemaCheck[];
 }
 
 export interface SchemaRelationship {

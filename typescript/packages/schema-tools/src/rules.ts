@@ -1,4 +1,5 @@
 import pluralize from "pluralize";
+import { checkExpressionColumns } from "./check-expression";
 import {
   RELATIONSHIP_TYPES,
   camelCase,
@@ -440,6 +441,49 @@ export const rules: Rule[] = [
           );
         }
       }
+    }
+  }),
+
+  rule("CHECK_UNKNOWN_COLUMN", "error", (schema, report) => {
+    // The columns the CLI DDL creates (apsoai/cli src/lib/ddl/index.ts).
+    const { props } = relationshipProperties(schema);
+    const joinColumns = joinColumnNames(schema);
+    const keywords = new Set([...PG_RESERVED, "between", "unknown"]);
+    for (const entity of entitiesOf(schema)) {
+      const checks = listOf(entity.checks);
+      if (checks.length === 0) continue;
+      const fieldNames = fieldsOf(entity).map((f) => f?.name).filter((n): n is string => typeof n === "string");
+      const columns = new Set(fieldNames);
+      if (!fieldsOf(entity).some((f) => f?.primary)) columns.add("id");
+      if (entity.created_at) columns.add("created_at");
+      if (entity.updated_at) columns.add("updated_at");
+      for (const p of props.get(entity.name)?.values() || []) {
+        if (p.foreignKey) columns.add(p.side.rel.joinColumnName || p.name);
+      }
+      for (const c of joinColumns.get(entity.name) || []) columns.add(c);
+      // OneToOne owner columns, as oneToOneColumns names them, unless joinColumnName replaces the name.
+      for (const rel of relationshipsOf(schema)) {
+        if (rel?.type !== "OneToOne" || rel.from !== entity.name || typeof rel.to !== "string") continue;
+        if ((rel.bi_directional && rel.to_name) || typeof rel.joinColumnName === "string") continue;
+        columns.add(`${camelCase(rel.to_name || rel.to)}Id`);
+      }
+      checks.forEach((check, i) => {
+        if (!check || typeof check !== "object" || typeof check.expression !== "string") return;
+        const label = typeof check.name === "string" && check.name !== "" ? `check "${check.name}"` : `check #${i + 1}`;
+        const seen = new Set<string>();
+        for (const ref of checkExpressionColumns(check.expression, keywords)) {
+          if (columns.has(ref.resolved) || seen.has(ref.resolved)) continue;
+          seen.add(ref.resolved);
+          const sameLetters = ref.quoted ? undefined : [...columns].find((c) => c.toLowerCase() === ref.resolved);
+          const advice = sameLetters
+            ? `Postgres reads ${ref.written} as "${ref.resolved}". Write it as "${sameLetters}" in double quotes.`
+            : "Use one of its columns or remove the check.";
+          report(
+            `Entity "${entity.name}" has ${label}, which names the column "${ref.written}". "${entity.name}" has no such column. ${advice}`,
+            { entity: entity.name, field: ref.written }
+          );
+        }
+      });
     }
   }),
 
