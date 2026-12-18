@@ -317,9 +317,10 @@ function generateCrudRoutes(target: any, options: CrudControllerOptions) {
     applyMethodDecorators(target, 'deleteOne', deleteOneDecorators);
   }
 
-  // PATCH Recover - PATCH /:id/recover (if soft delete is enabled)
+  // PATCH Recover - PATCH /:id/recover, only when query.softDelete is true
+  // (nestjsx 4.6 behavior; #105)
   if (!routes?.exclude?.includes('recoverOneBase') &&
-      options.query?.softDelete !== false) {
+      options.query?.softDelete === true) {
     const recoverOneDecorators = [
       Patch(`${one.path}/recover`),
       ApiOperation({

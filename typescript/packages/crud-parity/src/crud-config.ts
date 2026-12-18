@@ -42,6 +42,13 @@ export const REVIEW_CRUD_QUERY = {
   },
 };
 
+/**
+ * Soft delete for the memo controllers (#105). Typed any because nestjsx
+ * 4.5.0's QueryOptions has no softDelete, and an object with only that key
+ * fails its weak-type check (TS2559). 4.5.0 ignores the key at runtime.
+ */
+export const MEMO_CRUD_QUERY: any = { softDelete: true };
+
 /** Route surface restriction parity for the secure controller. */
 export const SECURE_ROUTES = {
   exclude: ['deleteOneBase', 'createManyBase'] as any,
