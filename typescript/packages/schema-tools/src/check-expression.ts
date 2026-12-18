@@ -97,7 +97,16 @@ function tokenize(expression: string): Token[] {
 const TYPE_WORDS = new Set(["precision", "varying", "with", "without", "time", "zone"]);
 
 /** Words that end a LIKE pattern operand before an ESCAPE clause could start. */
-const LIKE_BOUNDARY = new Set(["and", "or", "escape", "case", "when", "then", "else", "end", "is", "in", "between"]);
+const LIKE_BOUNDARY = new Set(["and", "or", "case", "when", "then", "else", "is", "in", "between"]);
+
+/**
+ * Unquoted words that cannot start the escape operand, so a word escape before them is a column.
+ * escape and case are not here: ESCAPE escape and ESCAPE CASE WHEN ... END are valid clauses.
+ */
+const NOT_OPERAND_START = new Set([
+  "and", "or", "is", "isnull", "notnull", "then", "else", "end", "when", "in", "between",
+  "like", "ilike", "similar", "not", "collate", "as", "from", "for",
+]);
 
 /**
  * Every column reference in the expression, in order, duplicates included.
@@ -143,20 +152,41 @@ export function checkExpressionColumns(expression: string, keywords: Set<string>
   };
 
   // True when the unquoted word escape at k starts the ESCAPE clause of a LIKE, ILIKE or
-  // SIMILAR TO pattern: a pattern operand comes before it at the same depth, and an operand follows.
+  // SIMILAR TO pattern: a complete pattern operand comes before it at the same depth, and an operand follows.
   const isLikeEscape = (k: number): boolean => {
+    // An escape operand must follow: not the end, not an operator other than (, not a word such as IS or AND.
     const next = tokens[k + 1];
     if (!next || (next.kind === "op" && next.text !== "(")) return false;
+    const nextWord = word(k + 1);
+    if (nextWord !== undefined && NOT_OPERAND_START.has(nextWord)) return false;
+    // The token before must end an operand. After a binary operator such as || the word is its operand.
+    const prev = tokens[k - 1];
+    if (!prev || (prev.kind === "op" && prev.text !== ")" && prev.text !== "]")) return false;
     let depth = 0;
     for (let j = k - 1; j >= 0; j--) {
-      if (isOp(j, ")")) depth++;
-      else if (isOp(j, "(")) {
+      if (isOp(j, ")") || isOp(j, "]")) depth++;
+      else if (isOp(j, "(") || isOp(j, "[")) {
         if (depth === 0) return false;
         depth--;
       } else if (depth === 0) {
         const w = word(j);
         const like = w === "like" || w === "ilike" || (w === "to" && word(j - 1) === "similar");
         if (like) return j < k - 1;
+        if (w === "end") {
+          // A CASE expression ends the pattern: continue before its matching CASE.
+          let ends = 1;
+          while (ends > 0 && --j >= 0) {
+            if (word(j) === "end") ends++;
+            else if (word(j) === "case") ends--;
+          }
+          if (j < 0) return false;
+          continue;
+        }
+        // An earlier ESCAPE clause ends the pattern; a column named escape does not.
+        if (w === "escape") {
+          if (isLikeEscape(j)) return false;
+          continue;
+        }
         if (isOp(j, ",") || (w !== undefined && LIKE_BOUNDARY.has(w))) return false;
       }
     }

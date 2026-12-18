@@ -1,4 +1,5 @@
 import { fixSchema, formatLintReport, lintSchema, rules, Schema, SchemaEntity, SchemaField } from "./index";
+import { checkExpressionColumns } from "./check-expression";
 import namingCases from "./fixtures/codegen-naming-cases.json";
 
 const errors = (schema: Schema) => lintSchema(schema).issues.filter((i) => i.severity === "error");
@@ -1037,5 +1038,93 @@ describe("CHECK_UNKNOWN_COLUMN", () => {
     expect(found.map((i) => i.field)).toEqual(["escape", "escape"]);
     expect(found[0].message).toContain("grant_pattern");
     expect(found[1].message).toContain("grant_case");
+  });
+test("[132.1] reports a column named escape that follows a LIKE pattern joined by || when IS follows it", () => {
+    const found = withRule(grant([{ name: "grant_concat_is", expression: "code LIKE 'a' || escape IS TRUE" }]));
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ entity: "Grant", field: "escape" });
+  });
+
+  test("[132.2] reports the word escape as a column when AND, OR, THEN or AS follows it", () => {
+    const found = withRule(
+      grant([
+        { name: "grant_and", expression: "code LIKE 'a' || escape AND esc <> ''" },
+        { name: "grant_or", expression: "code LIKE 'a' || escape OR esc <> ''" },
+        { name: "grant_then", expression: "CASE WHEN code LIKE 'a' || escape THEN 1 ELSE 0 END = 1" },
+        { name: "grant_as", expression: "CAST(code LIKE 'a' || escape AS boolean)" },
+      ])
+    );
+    expect(found).toHaveLength(4);
+    expect(found.map((i) => i.entity)).toEqual(["Grant", "Grant", "Grant", "Grant"]);
+    expect(found.map((i) => i.field)).toEqual(["escape", "escape", "escape", "escape"]);
+    ["grant_and", "grant_or", "grant_then", "grant_as"].forEach((name, i) => expect(found[i].message).toContain(name));
+  });
+
+  test("[132.3] reports the word escape as a column when a binary operator comes directly before it", () => {
+    const found = withRule(
+      grant([
+        { name: "grant_collate", expression: 'code LIKE \'a\' || escape COLLATE "C"' },
+        { name: "grant_double", expression: "code LIKE 'a!%' || escape ESCAPE esc" },
+      ])
+    );
+    expect(found).toHaveLength(2);
+    expect(found.map((i) => i.entity)).toEqual(["Grant", "Grant"]);
+    expect(found.map((i) => i.field)).toEqual(["escape", "escape"]);
+    expect(found[0].message).toContain("grant_collate");
+    expect(found[1].message).toContain("grant_double");
+  });
+
+  test("[132.4] reports no issue for a column named escape that the entity has in a compound LIKE pattern", () => {
+    const schema = grant(
+      numbered([
+        "code LIKE 'a' || escape IS TRUE",
+        "code LIKE 'a' || escape AND code <> ''",
+        "code LIKE 'a!%' || escape ESCAPE '!'",
+        "code LIKE 'a' || 'b!%' ESCAPE escape",
+      ]),
+      ["code", "escape"]
+    );
+    expect(withRule(schema)).toEqual([]);
+  });
+
+  test("[132.5] skips the word ESCAPE when a compound || pattern comes before it and an operand follows", () => {
+    const schema = grant(
+      numbered([
+        "code LIKE 'a' || 'b!%' ESCAPE '!'",
+        "code LIKE 'a' || esc ESCAPE '!'",
+        "code LIKE lower(code) || 'x' ESCAPE esc",
+        "code LIKE 'a!%' ESCAPE CASE WHEN esc <> '' THEN esc ELSE '!' END",
+      ])
+    );
+    expect(withRule(schema)).toEqual([]);
+  });
+
+  test("[132.6] reports the escape operand after a compound || pattern when it is a column the entity does not have", () => {
+    const found = withRule(grant([{ name: "grant_concat_escape", expression: "code LIKE 'a' || 'b!%' ESCAPE ghost" }]));
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ entity: "Grant", field: "ghost" });
+  });
+
+  test("[132.7] returns a column named escape once and skips the ESCAPE keyword that follows it", () => {
+    const refs = checkExpressionColumns("code LIKE 'a!%' || escape ESCAPE esc", new Set(["like", "is"]));
+    expect(refs.map((r) => r.resolved)).toEqual(["code", "escape", "esc"]);
+    expect(refs.map((r) => r.written)).toEqual(["code", "escape", "esc"]);
+  });
+
+  test("[132.8] skips the word ESCAPE when the pattern ends with an array subscript or a CASE expression", () => {
+    const schema = grant(
+      numbered([
+        "code LIKE 'a' || patterns[1] ESCAPE esc",
+        "code LIKE CASE WHEN esc <> '' THEN 'a!%' ELSE 'b!%' END ESCAPE '!'",
+      ]),
+      ["code", "esc", "patterns"]
+    );
+    expect(withRule(schema)).toEqual([]);
+  });
+
+  test("[132.9] reports an escape operand named escape after a compound || pattern when the entity does not have it", () => {
+    const found = withRule(grant([{ name: "grant_escape_operand", expression: "code LIKE 'a' || 'b!%' ESCAPE escape" }]));
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ entity: "Grant", field: "escape" });
   });
 });
