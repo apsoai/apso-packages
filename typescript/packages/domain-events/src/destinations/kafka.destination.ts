@@ -5,6 +5,8 @@ const KAFKA_AUTH_MODES = ['none', 'msk-iam'] as const;
 type KafkaAuthMode = (typeof KAFKA_AUTH_MODES)[number];
 
 const MSK_IAM_SIGNER = 'aws-msk-iam-sasl-signer-js';
+const MSK_IAM_SIGNER_NOT_FOUND =
+  /^Cannot find module ['"]aws-msk-iam-sasl-signer-js['"](\s|$)/;
 
 /**
  * The Kafka message value: the event fields a consumer needs, with
@@ -186,10 +188,14 @@ function loadMskIamSigner(): MskIamSigner {
     return require(MSK_IAM_SIGNER);
   } catch (err) {
     const e = err as { code?: unknown; message?: unknown };
+    if (typeof e?.message !== 'string') throw err;
+    // Node appends a "Require stack" after the first line. That stack names
+    // the signer path when a dependency of the signer is absent, so check
+    // only the first line for the signer as the missing module.
+    const firstLine = e.message.split(/\r?\n/)[0];
     if (
-      e?.code === 'MODULE_NOT_FOUND' &&
-      typeof e.message === 'string' &&
-      e.message.includes(MSK_IAM_SIGNER)
+      e.code === 'MODULE_NOT_FOUND' &&
+      MSK_IAM_SIGNER_NOT_FOUND.test(firstLine)
     ) {
       throw new Error(
         `EVENTS_KAFKA_AUTH=msk-iam requires '${MSK_IAM_SIGNER}' — ` +
