@@ -1,6 +1,6 @@
 {
   "name": "@apso/domain-events",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "description": "Durable domain-event spine (transactional outbox + runtime-selected delivery) for NestJS + TypeORM.",
   "license": "MIT",
   "repository": {
