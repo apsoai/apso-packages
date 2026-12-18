@@ -472,14 +472,30 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
    */
   protected shapeResponse<R>(req: ParsedRequest, saved: R): R {
     if (!saved || typeof saved !== 'object' || !this.rootColumnNames()) return saved;
-    const keep = new Set<string>(
-      this.getSelect(req.parsed, this.queryOptions(req)).map(column => column.replace(/^entity\./, '').split('.')[0]),
-    );
-    for (const relation of this.repository.metadata?.relations ?? []) keep.add(relation.propertyName);
-    for (const key of Object.keys(saved as any)) {
-      if (!keep.has(key)) delete (saved as any)[key];
-    }
+    const selected = this.getSelect(req.parsed, this.queryOptions(req)).map(column => column.replace(/^entity\./, ''));
+    const relations = (this.repository.metadata?.relations ?? []).map(relation => relation.propertyName);
+    this.keepPaths(saved as any, selected, relations);
     return saved;
+  }
+
+  /**
+   * Delete, in place, every key of `row` that no path in `paths` names. A
+   * path such as `profile.displayName` keeps only that key of the embedded
+   * `profile` object, so an excluded sibling (`profile.privateNote`) is
+   * removed, and an embedded object left with no key is removed too.
+   */
+  protected keepPaths(row: Record<string, any>, paths: string[], keepWhole: string[] = []): void {
+    for (const key of Object.keys(row)) {
+      if (keepWhole.includes(key) || paths.includes(key)) continue;
+      const nested = paths.filter(path => path.startsWith(`${key}.`)).map(path => path.slice(key.length + 1));
+      const value = row[key];
+      if (nested.length === 0 || !value || typeof value !== 'object' || value instanceof Date) {
+        delete row[key];
+        continue;
+      }
+      this.keepPaths(value, nested);
+      if (Object.keys(value).length === 0) delete row[key];
+    }
   }
 
   /**
@@ -505,7 +521,10 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
    * create adds a row and never writes over the one that already has the key.
    */
   protected forCreate<D>(req: ParsedRequest, dto: D): D {
-    const body: any = this.withAuthPersist(req, dto);
+    // Route values win over the body on create, as nestjsx's
+    // prepareEntityBeforeSave writes them (there is no allowParamsOverride
+    // for create); auth.persist wins over both.
+    const body: any = this.withAuthPersist(req, this.pinRouteValues(req, dto));
     if (!this.pins(req) || !body || typeof body !== 'object') return body;
     const out = { ...body };
     // A relation object sent for a key column becomes that column: save()
@@ -755,7 +774,10 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
     // nestjsx, so a column named in both exclude and persist (or an excluded
     // primary key) is still returned. The primary key comes first and each
     // column once (nestjsx issue #777); column order does not change the row.
-    const persist = (options?.persist ?? []).filter(isColumn);
+    // A persisted column TypeORM hides (select: false) stays hidden unless the
+    // request names it in fields.
+    const selectable = known ? new Set(this.selectableColumns()) : null;
+    const persist = (options?.persist ?? []).filter(f => isColumn(f) && (!selectable || selectable.has(f)));
     const uniqueFields = [...new Set([...this.rootPrimaryKeys(), ...persist, ...columns])];
     return uniqueFields.map(field => `entity.${field}`);
   }

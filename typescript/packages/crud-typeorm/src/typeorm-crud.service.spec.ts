@@ -1142,6 +1142,40 @@ describe('TypeOrmCrudService', () => {
       expect(saved).toEqual({ name: 'B' });
     });
 
+    it('[106.9] keeps only the selected columns of an embedded object in a mutation response', async () => {
+      const embeddedColumns = [
+        { propertyName: 'id', propertyPath: 'id', isSelect: true },
+        { propertyName: 'name', propertyPath: 'name', isSelect: true },
+        { propertyName: 'displayName', propertyPath: 'profile.displayName', isSelect: true },
+        { propertyName: 'privateNote', propertyPath: 'profile.privateNote', isSelect: true },
+      ];
+      const embeddedRepo = { ...(repo as any), metadata: { ...(repo as any).metadata, columns: embeddedColumns, relations: [] } };
+      const embeddedSvc = new TypeOrmCrudService(embeddedRepo as Repository<TestEntity>, {});
+      builder.getOne.mockResolvedValue({ id: 1, name: 'A', profile: { displayName: 'a', privateNote: 'hidden' } });
+      const one = req({ paramsFilter: [{ field: 'id', operator: '$eq', value: 1 }] }, { query: { exclude: ['profile.privateNote'] } });
+      expect(await embeddedSvc.updateOne(one, { name: 'C' } as any)).toEqual({ id: 1, name: 'C', profile: { displayName: 'a' } });
+      // An embedded object with no selected column is removed.
+      const none = req({ paramsFilter: [{ field: 'id', operator: '$eq', value: 1 }] }, { query: { exclude: ['profile.displayName', 'profile.privateNote'] } });
+      builder.getOne.mockResolvedValue({ id: 1, name: 'A', profile: { displayName: 'a', privateNote: 'hidden' } });
+      expect(await embeddedSvc.updateOne(none, { name: 'D' } as any)).toEqual({ id: 1, name: 'D' });
+    });
+
+    it('[106.3] does not let query.persist select a select: false column', () => {
+      expect(select({}, { persist: ['secret', 'active'] })).toEqual(['entity.id', 'entity.active', 'entity.name', 'entity.email', 'entity.authorId']);
+      expect(select({ fields: ['name'] }, { persist: ['secret'] })).toEqual(['entity.id', 'entity.name']);
+    });
+
+    it('[106.6] POST keeps the route values over the body, in createOne and createMany', async () => {
+      const route = req({ paramsFilter: [{ field: 'authorId', operator: '$eq', value: 1 }] });
+      await svc.createOne(route, { name: 'New', authorId: 2, author: { id: 2 } } as any);
+      expect((repo.save as jest.Mock).mock.calls[0][0]).toEqual({ name: 'New', authorId: 1 });
+      await svc.createMany(route, { bulk: [{ name: 'A', authorId: 2 }, { name: 'B', author: { id: 3 } }] } as any);
+      expect((repo.save as jest.Mock).mock.calls[1][0]).toEqual([{ name: 'A', authorId: 1 }, { name: 'B', authorId: 1 }]);
+      // auth.persist still wins over the route value on create.
+      await svc.createOne(req({ paramsFilter: [{ field: 'authorId', operator: '$eq', value: 1 }], authPersist: { authorId: 7 } }), { name: 'P', authorId: 2 } as any);
+      expect((repo.save as jest.Mock).mock.calls[2][0]).toMatchObject({ authorId: 7 });
+    });
+
     it('[106.8] with returnShallow answers with the saved row as written', async () => {
       const routes = { createOneBase: { returnShallow: true }, updateOneBase: { returnShallow: true }, replaceOneBase: { returnShallow: true } };
       const options = { query: { exclude: ['email'] }, routes };
