@@ -22,6 +22,11 @@ jest.mock(
   { virtual: true },
 );
 jest.mock(
+  'aws-msk-iam-sasl-signer-js',
+  () => moduleNotFound('aws-msk-iam-sasl-signer-js'),
+  { virtual: true },
+);
+jest.mock(
   '@nestjs/microservices',
   () => moduleNotFound('@nestjs/microservices'),
   { virtual: true },
@@ -35,6 +40,8 @@ const OLD_ENV = process.env;
 
 beforeEach(() => {
   process.env = { ...OLD_ENV };
+  delete process.env.EVENTS_KAFKA_AUTH;
+  delete process.env.AWS_REGION;
 });
 
 afterEach(() => {
@@ -57,6 +64,16 @@ describe('lazy broker adapters — clear install error when SDK is missing', () 
     process.env.EVENTS_KAFKA_BROKERS = 'localhost:9092';
     await expect(new KafkaDestination().send(event)).rejects.toThrow(
       /npm install @nestjs\/microservices kafkajs rxjs/,
+    );
+  });
+
+  it('[107.6] rejects msk-iam when aws-msk-iam-sasl-signer-js is not installed with an error that gives the install command', async () => {
+    process.env.EVENTS_KAFKA_TOPIC = 'topic';
+    process.env.EVENTS_KAFKA_BROKERS = 'localhost:9092';
+    process.env.EVENTS_KAFKA_AUTH = 'msk-iam';
+    process.env.AWS_REGION = 'us-east-1';
+    await expect(new KafkaDestination().send(event)).rejects.toThrow(
+      /npm install aws-msk-iam-sasl-signer-js/,
     );
   });
 
