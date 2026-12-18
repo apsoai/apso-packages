@@ -942,4 +942,100 @@ describe("CHECK_UNKNOWN_COLUMN", () => {
     expect(found).toHaveLength(2);
     expect(found.map((i) => [i.entity, i.field])).toEqual([["Stay", "capacity"], ["Stay", "order"]]);
   });
+
+  const grant = (checks: unknown, fieldNames: string[] = ["code", "esc"]): Schema => ({
+    entities: [
+      {
+        name: "Grant",
+        created_at: true,
+        updated_at: true,
+        fields: fieldNames.map((name): SchemaField => ({ name, type: "text" })),
+        checks,
+      } as SchemaEntity,
+    ],
+    relationships: [],
+  });
+  const numbered = (expressions: string[]) => expressions.map((expression, i) => ({ name: "grant_ck_" + (i + 1), expression }));
+
+  test("[127.1] reports no issue for the word ESCAPE when the escape operand is a column of the entity", () => {
+    const schema = grant(
+      numbered([
+        "code LIKE 'a!%' ESCAPE esc",
+        "code NOT ILIKE 'b#%' ESCAPE '#'",
+        "code SIMILAR TO 'c!%' ESCAPE esc",
+        "code LIKE lower('D!%') ESCAPE esc AND code <> ''",
+      ])
+    );
+    expect(withRule(schema)).toEqual([]);
+  });
+
+  test("[127.2] reports the escape operand when it is a column the entity does not have", () => {
+    const found = withRule(grant([{ name: "grant_escape", expression: "code LIKE 'a!%' ESCAPE ghost" }]));
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ entity: "Grant", field: "ghost" });
+  });
+
+  test("[127.3] accepts a column named escape in and out of a LIKE ... ESCAPE clause", () => {
+    const schema = grant(
+      numbered([
+        "escape <> ''",
+        "code LIKE 'a!%' ESCAPE escape",
+        "code LIKE escape IS TRUE",
+        "CASE WHEN code LIKE 'a%' THEN escape ELSE code END <> ''",
+      ]),
+      ["code", "escape"]
+    );
+    expect(withRule(schema)).toEqual([]);
+  });
+
+  test("[127.4] reports the word escape as a column when no LIKE pattern comes before it", () => {
+    const found = withRule(grant([{ name: "grant_escape_col", expression: "code LIKE 'a%' OR escape > 0" }]));
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ entity: "Grant", field: "escape" });
+  });
+
+  test("[127.5] reports an unknown column that follows a line comment ended by a carriage return", () => {
+    const found = withRule(grant([{ name: "grant_cr", expression: "code <> '' -- note\rAND ghost > 0" }]));
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ entity: "Grant", field: "ghost" });
+  });
+
+  test("[127.6] ignores an unknown name in a line comment ended by a line feed or by a carriage return and line feed", () => {
+    const expressions = ["code <> '' -- ghost\nAND esc <> ''", "code <> '' -- ghost\r\nAND esc <> ''"];
+    expect(expressions[0]).toContain("\n");
+    expect(expressions[1]).toContain("\r\n");
+    expect(withRule(grant(numbered(expressions)))).toEqual([]);
+  });
+
+  test("[127.7] ignores each word of the typed literal national character varying 'x'", () => {
+    const schema = grant(
+      numbered([
+        "code <> national character varying 'x'",
+        "code <> national char varying 'x'",
+        "code <> national character 'x'",
+        "code <> character varying 'x' AND esc <> ''",
+      ])
+    );
+    expect(withRule(schema)).toEqual([]);
+  });
+
+  test("[127.8] reports an unknown column that precedes the operator before a typed literal", () => {
+    const found = withRule(grant([{ name: "grant_national", expression: "ghost = national character varying 'x'" }]));
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ entity: "Grant", field: "ghost" });
+  });
+
+  test("[127.9] reports the word escape as a column when it is the pattern or a CASE branch after LIKE", () => {
+    const found = withRule(
+      grant([
+        { name: "grant_pattern", expression: "code LIKE escape IS TRUE" },
+        { name: "grant_case", expression: "CASE WHEN code LIKE 'a%' THEN escape ELSE code END <> ''" },
+      ])
+    );
+    expect(found).toHaveLength(2);
+    expect(found.map((i) => i.entity)).toEqual(["Grant", "Grant"]);
+    expect(found.map((i) => i.field)).toEqual(["escape", "escape"]);
+    expect(found[0].message).toContain("grant_pattern");
+    expect(found[1].message).toContain("grant_case");
+  });
 });
