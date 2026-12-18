@@ -15,6 +15,8 @@ import {
   OneToOne,
   PrimaryGeneratedColumn,
   Relation,
+  UpdateDateColumn,
+  VersionColumn,
 } from 'typeorm';
 
 @Entity('authors')
@@ -168,6 +170,13 @@ export class Memo {
 
   @DeleteDateColumn({ type: 'timestamptz', nullable: true })
   deletedAt: Date | null;
+
+  /** #118: a restore UPDATE on a live row would change these two columns. */
+  @UpdateDateColumn({ type: 'timestamptz' })
+  updatedAt: Date;
+
+  @VersionColumn()
+  version: number;
 }
 
 export const ALL_ENTITIES = [Author, Profile, Post, Comment, Category, Review, Memo];
