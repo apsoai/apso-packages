@@ -6,10 +6,11 @@ import { InjectRepository, TypeOrmModule } from '@nestjs/typeorm';
 import { Repository, DataSource } from 'typeorm';
 import { Crud, CrudAuth } from '@nestjsx/crud';
 import { TypeOrmCrudService } from '@nestjsx/crud-typeorm';
-import { ALL_ENTITIES, Author, Comment, Post, Review } from './entities';
+import { ALL_ENTITIES, Author, Comment, Memo, Post, Review } from './entities';
 import {
   AUTHOR_CRUD_QUERY,
   COMMENT_CRUD_QUERY,
+  MEMO_CRUD_QUERY,
   POST_CRUD_QUERY,
   REVIEW_CRUD_QUERY,
   SCOPED_AUTH,
@@ -102,6 +103,32 @@ export class NxScopedPostController {
   constructor(public service: NxPostService) {}
 }
 
+@Injectable()
+export class NxMemoService extends TypeOrmCrudService<Memo> {
+  constructor(@InjectRepository(Memo) repo: Repository<Memo>) {
+    super(repo);
+  }
+}
+
+@Crud({
+  model: { type: Memo },
+  query: MEMO_CRUD_QUERY,
+})
+@Controller('memos')
+export class NxMemoController {
+  constructor(public service: NxMemoService) {}
+}
+
+@Crud({
+  model: { type: Memo },
+  query: MEMO_CRUD_QUERY,
+})
+@CrudAuth(SCOPED_AUTH)
+@Controller('scoped-memos')
+export class NxScopedMemoController {
+  constructor(public service: NxMemoService) {}
+}
+
 export function buildNestjsxModule(dataSourceFactory: () => Promise<DataSource>) {
   @Module({
     imports: [
@@ -118,8 +145,10 @@ export function buildNestjsxModule(dataSourceFactory: () => Promise<DataSource>)
       NxReviewController,
       NxSecurePostController,
       NxScopedPostController,
+      NxMemoController,
+      NxScopedMemoController,
     ],
-    providers: [NxPostService, NxCommentService, NxAuthorService, NxReviewService, HeaderGuard],
+    providers: [NxPostService, NxCommentService, NxAuthorService, NxReviewService, NxMemoService, HeaderGuard],
   })
   class NestjsxAppModule {}
   return NestjsxAppModule;

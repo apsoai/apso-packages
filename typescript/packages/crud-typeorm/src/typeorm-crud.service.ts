@@ -509,9 +509,38 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
     return undefined;
   }
 
+  /**
+   * PATCH /:id/recover (#105). Finds the row the route names, deleted rows
+   * included, through the same select, joins and where clause as getOne, so
+   * the caller's auth filter limits which rows can be recovered. Restores it
+   * by primary key and answers with the row read back. A row that is not
+   * deleted answers 200 and is left as it is (nestjsx 4.6 behavior).
+   */
   async recoverOne(req: ParsedRequest): Promise<RecoverOneResponse<T>> {
-    // Implementation for soft delete recovery
-    throw new Error('Recover operation not implemented');
+    const isPostgrest = req.parsed.dialect === 'postgrest';
+    const entity = await this.repository.manager.transaction(async manager => {
+      const found = await this.findWithDeleted(manager, req, isPostgrest);
+      if (!found) {
+        throw new NotFoundException(`${this.entityName()} not found`);
+      }
+      await manager.restore(this.repository.target, this.primaryKeyValues(found));
+      const recovered = await this.findWithDeleted(manager, req, isPostgrest);
+      if (!recovered) {
+        throw new NotFoundException(`${this.entityName()} not found`);
+      }
+      return recovered;
+    });
+    return isPostgrest ? this.applyFieldAliases([entity], req)[0] : entity;
+  }
+
+  /** The row getOne would read, soft-deleted or not. */
+  protected findWithDeleted(manager: EntityManager, req: ParsedRequest, isPostgrest: boolean): Promise<T | null> {
+    const queryBuilder = manager.createQueryBuilder<T>(this.repository.target, 'entity');
+    this.applySelect(queryBuilder, req);
+    const aliases = this.applyJoins(queryBuilder, req);
+    this.applyWhere(queryBuilder, req, aliases);
+    queryBuilder.withDeleted();
+    return this.run(() => queryBuilder.getOne(), isPostgrest);
   }
 
   /**

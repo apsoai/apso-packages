@@ -5,6 +5,7 @@
  */
 import {
   Column,
+  DeleteDateColumn,
   Entity,
   JoinColumn,
   JoinTable,
@@ -153,4 +154,20 @@ export class Review {
   postId: number;
 }
 
-export const ALL_ENTITIES = [Author, Profile, Post, Comment, Category, Review];
+/** Soft delete and recover (#105): a row with a @DeleteDateColumn. */
+@Entity('memos')
+export class Memo {
+  @PrimaryGeneratedColumn()
+  id: number;
+
+  @Column('int')
+  authorId: number;
+
+  @Column({ type: 'varchar' })
+  text: string;
+
+  @DeleteDateColumn({ type: 'timestamptz', nullable: true })
+  deletedAt: Date | null;
+}
+
+export const ALL_ENTITIES = [Author, Profile, Post, Comment, Category, Review, Memo];

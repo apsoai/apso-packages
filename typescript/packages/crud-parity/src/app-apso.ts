@@ -17,10 +17,11 @@ import * as apsoCrud from '@apso/crud';
 // (candidate unscoped) instead of crashing the suite at import.
 const ApCrudAuth: any = (apsoCrud as any).CrudAuth ?? (() => (t: any) => t);
 import { TypeOrmCrudService } from '@apso/crud-typeorm';
-import { ALL_ENTITIES, Author, Comment, Post, Review } from './entities';
+import { ALL_ENTITIES, Author, Comment, Memo, Post, Review } from './entities';
 import {
   AUTHOR_CRUD_QUERY,
   COMMENT_CRUD_QUERY,
+  MEMO_CRUD_QUERY,
   POST_CRUD_QUERY,
   REVIEW_CRUD_QUERY,
   SCOPED_AUTH,
@@ -113,6 +114,32 @@ export class ApScopedPostController {
   constructor(public service: ApPostService) {}
 }
 
+@Injectable()
+export class ApMemoService extends TypeOrmCrudService<Memo> {
+  constructor(@InjectRepository(Memo) repo: Repository<Memo>) {
+    super(repo);
+  }
+}
+
+@Crud({
+  model: { type: Memo },
+  query: MEMO_CRUD_QUERY,
+})
+@Controller('memos')
+export class ApMemoController {
+  constructor(public service: ApMemoService) {}
+}
+
+@Crud({
+  model: { type: Memo },
+  query: MEMO_CRUD_QUERY,
+})
+@ApCrudAuth(SCOPED_AUTH)
+@Controller('scoped-memos')
+export class ApScopedMemoController {
+  constructor(public service: ApMemoService) {}
+}
+
 export function buildApsoModule(dataSourceFactory: () => Promise<DataSource>) {
   @Module({
     imports: [
@@ -129,8 +156,10 @@ export function buildApsoModule(dataSourceFactory: () => Promise<DataSource>) {
       ApReviewController,
       ApSecurePostController,
       ApScopedPostController,
+      ApMemoController,
+      ApScopedMemoController,
     ],
-    providers: [ApPostService, ApCommentService, ApAuthorService, ApReviewService, HeaderGuard],
+    providers: [ApPostService, ApCommentService, ApAuthorService, ApReviewService, ApMemoService, HeaderGuard],
   })
   class ApsoAppModule {}
   return ApsoAppModule;
