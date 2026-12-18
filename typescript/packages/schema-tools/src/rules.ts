@@ -185,6 +185,32 @@ export const rules: Rule[] = [
     }
   }),
 
+  rule("ENTITY_TABLE_COLLISION", "error", (schema, report) => {
+    // Pairwise: each later entity is reported once, against the first earlier
+    // entity whose table or case-folded name it shares. Exact duplicates are
+    // DUPLICATE_ENTITY_NAME's case.
+    const table = (e: SchemaEntity) =>
+      typeof e.table === "string" && e.table ? tableName(e) : snakeCase(e.name);
+    const seen: SchemaEntity[] = [];
+    for (const b of entitiesOf(schema)) {
+      if (typeof b.name !== "string" || !IDENTIFIER.test(b.name)) continue;
+      if (seen.some((a) => a.name === b.name)) continue;
+      const bTable = table(b).toLowerCase();
+      const a = seen.find((x) => x.name.toLowerCase() === b.name.toLowerCase() || table(x).toLowerCase() === bTable);
+      seen.push(b);
+      if (!a) continue;
+      const shared = table(a).toLowerCase() === bTable;
+      report(
+        a.name.toLowerCase() === b.name.toLowerCase()
+          ? shared
+            ? `Entities "${a.name}" and "${b.name}" differ only by letter case: both map to the table "${table(a)}" and their generated folders collide on a case-insensitive file system. Rename one entity.`
+            : `Entities "${a.name}" and "${b.name}" differ only by letter case, so their generated folders collide on a case-insensitive file system. Rename one entity.`
+          : `Entities "${a.name}" and "${b.name}" both map to the table "${table(a)}", so apso generate writes one over the other. Rename one entity or give one a distinct "table".`,
+        { entity: b.name }
+      );
+    }
+  }),
+
   rule("RESERVED_ENTITY_NAME", "error", (schema, report) => {
     const names = new Set(entitiesOf(schema).map((e) => e.name));
     for (const entity of entitiesOf(schema)) {

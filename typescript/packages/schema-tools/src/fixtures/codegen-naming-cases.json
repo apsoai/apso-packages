@@ -130,6 +130,17 @@
         "relationships": [{ "from": "Note", "to": "Contact", "type": "ManyToOne", "bi_directional": false }]
       },
       "error": null
+    },
+    {
+      "name": "entities differing only by letter case share a table",
+      "schema": {
+        "entities": [
+          { "name": "Member", "fields": [{ "name": "label", "type": "text" }] },
+          { "name": "member", "fields": [{ "name": "label", "type": "text" }] }
+        ],
+        "relationships": []
+      },
+      "error": { "code": "ENTITY_TABLE_COLLISION", "entity": "member" }
     }
   ]
 }

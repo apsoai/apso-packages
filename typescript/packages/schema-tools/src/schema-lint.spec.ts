@@ -22,7 +22,7 @@ describe("codegen naming cases", () => {
     for (const c of namingCases.cases) {
       const schema = c.schema as unknown as Schema;
       const { schema: fixed } = fixSchema(schema);
-      if (c.error?.code === "DUPLICATE_ENTITY_NAME") continue; // not auto-fixable by design
+      if (c.error?.code === "DUPLICATE_ENTITY_NAME" || c.error?.code === "ENTITY_TABLE_COLLISION") continue; // not auto-fixable by design
       expect(errors(fixed)).toEqual([]);
       expect(fixed.entities).toHaveLength(schema.entities.length);
       expect(fixed.relationships).toHaveLength(schema.relationships!.length);
@@ -237,6 +237,107 @@ describe("error rules", () => {
     const { schema: fixed } = fixSchema(schema);
     expect(errors(fixed)).toEqual([]);
     expect(fixed.relationships!.map((r) => Boolean(r.nullable))).toEqual([true, false, true]);
+  });
+});
+
+describe("ENTITY_TABLE_COLLISION", () => {
+  const collisions = (schema: Schema) => lintSchema(schema).issues.filter((i) => i.rule === "ENTITY_TABLE_COLLISION");
+  const withTable = (name: string, table: string): SchemaEntity => ({ ...entity(name), table });
+
+  test("[110.1] reports one error naming Member, member and the table member", () => {
+    const found = collisions({ entities: [entity("Member"), entity("member")], relationships: [] });
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ severity: "error", entity: "member" });
+    expect(found[0].message).toContain('"Member"');
+    expect(found[0].message).toContain('"member"');
+    expect(found[0].message).toContain('table "member"');
+    expect(found[0].message).toMatch(/Rename one entity/);
+    expect(found[0].message).not.toMatch(/"table"/);
+  });
+
+  test("[110.2] reports Member and TeamMember with table member", () => {
+    const found = collisions({ entities: [entity("Member"), withTable("TeamMember", "member")], relationships: [] });
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ severity: "error", entity: "TeamMember" });
+    expect(found[0].message).toContain('"Member"');
+    expect(found[0].message).toContain('"TeamMember"');
+    expect(found[0].message).toContain('table "member"');
+    expect(found[0].message).toMatch(/Rename one entity or give one a distinct "table"/);
+  });
+
+  test("[110.3] compares table names without regard to letter case", () => {
+    const found = collisions({ entities: [entity("Member"), withTable("TeamMember", "Member")], relationships: [] });
+    expect(found).toHaveLength(1);
+    expect(found[0].entity).toBe("TeamMember");
+  });
+
+  test("[110.4] reports names differing only by case even when tables differ", () => {
+    const found = collisions({ entities: [entity("Member"), withTable("member", "member_record")], relationships: [] });
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ severity: "error", entity: "member" });
+    expect(found[0].message).toContain('"Member"');
+    expect(found[0].message).toContain('"member"');
+    expect(found[0].message).toMatch(/generated folders collide/);
+    expect(found[0].message).toMatch(/case-insensitive/);
+    expect(found[0].message).not.toMatch(/"table"/);
+  });
+
+  test("[110.5] reports nothing for entities with different table names", () => {
+    expect(collisions({ entities: [entity("Member"), entity("TeamMember")], relationships: [] })).toEqual([]);
+  });
+
+  test("[110.6] leaves exact duplicates to DUPLICATE_ENTITY_NAME", () => {
+    const issues = lintSchema({ entities: [entity("Contact"), entity("Contact")], relationships: [] }).issues;
+    expect(issues.filter((i) => i.rule === "DUPLICATE_ENTITY_NAME").map((i) => i.entity)).toEqual(["Contact"]);
+    expect(issues.filter((i) => i.rule === "ENTITY_TABLE_COLLISION")).toEqual([]);
+  });
+
+  test("[110.7] offers no automatic fix", () => {
+    const schema: Schema = { entities: [entity("Member"), entity("member")], relationships: [] };
+    expect(collisions(schema).map((i) => i.fixable)).toEqual([false]);
+    const { schema: fixed, applied } = fixSchema(schema);
+    expect(fixed.entities.map((e) => e.name)).toEqual(["Member", "member"]);
+    expect(applied.filter((i) => i.rule === "ENTITY_TABLE_COLLISION")).toEqual([]);
+    expect(collisions(fixed)).toHaveLength(1);
+  });
+
+  test("[110.8] the codegen naming fixtures cover Member and member", () => {
+    const c = namingCases.cases.find((x) => x.error?.code === "ENTITY_TABLE_COLLISION");
+    expect(c).toBeDefined();
+    expect(c!.schema.entities.map((e) => e.name)).toEqual(["Member", "member"]);
+    expect(c!.error).toEqual({ code: "ENTITY_TABLE_COLLISION", entity: "member" });
+    expect(errors(c!.schema as unknown as Schema)[0]).toMatchObject({ rule: "ENTITY_TABLE_COLLISION", entity: "member" });
+  });
+
+  test("[110.9] reports each later entity once against the first entity it collides with", () => {
+    const found = collisions({
+      entities: [entity("Member"), withTable("TeamMember", "member"), entity("member")],
+      relationships: [],
+    });
+    expect(found.map((i) => i.entity)).toEqual(["TeamMember", "member"]);
+    for (const issue of found) expect(issue.message).toContain('"Member"');
+  });
+
+  test("[110.10] reports a case variant once when an exact duplicate is also present", () => {
+    const issues = lintSchema({ entities: [entity("Contact"), entity("Contact"), entity("contact")], relationships: [] }).issues;
+    expect(issues.filter((i) => i.rule === "DUPLICATE_ENTITY_NAME").map((i) => i.entity)).toEqual(["Contact"]);
+    expect(issues.filter((i) => i.rule === "ENTITY_TABLE_COLLISION").map((i) => i.entity)).toEqual(["contact"]);
+  });
+
+  test("[110.11] reports differently spelled names that snake_case to the same table", () => {
+    const found = collisions({ entities: [entity("UserProfile"), entity("user_profile")], relationships: [] });
+    expect(found.map((i) => i.entity)).toEqual(["user_profile"]);
+    expect(found[0].message).toContain('"UserProfile"');
+    expect(found[0].message).toContain('"user_profile"');
+    expect(found[0].message).toContain('table "user_profile"');
+    expect(found[0].message).toMatch(/Rename one entity or give one a distinct "table"/);
+  });
+
+  test("ignores entities with invalid names and non-string tables without throwing", () => {
+    const schema = { entities: [entity("Member"), { ...entity("Other"), table: 42 }, entity("")], relationships: [] } as unknown as Schema;
+    const check = rules.find((r) => r.id === "ENTITY_TABLE_COLLISION")!.check;
+    expect(() => check(schema)).not.toThrow();
+    expect(check(schema)).toEqual([]);
   });
 });
 
