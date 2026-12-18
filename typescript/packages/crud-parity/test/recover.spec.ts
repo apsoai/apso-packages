@@ -219,3 +219,33 @@ describe('PATCH /:id/recover on a row that is not deleted (#118)', () => {
     expect(stored?.updatedAt.toISOString()).toBe(SEEDED_AT);
   });
 });
+
+describe('PATCH /:id/recover when the metadata read can fail (#134)', () => {
+  it('[134.1] recovers a soft-deleted row and clears its deletedAt', async () => {
+    await softDelete(candDs, 1);
+
+    const res = await recover('/memos/1/recover');
+
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ id: 1, authorId: 1, text: 'mine', deletedAt: null });
+    expect((await storedMemo(candDs, 1))?.deletedAt).toBeNull();
+  });
+
+  it('[134.2] recovers a row that is not deleted and keeps all its stored values', async () => {
+    const res = await recover('/memos/1/recover');
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({
+      id: 1,
+      authorId: 1,
+      text: 'mine',
+      deletedAt: null,
+      version: 1,
+      updatedAt: SEEDED_AT,
+    });
+    const stored = await storedMemo(candDs, 1);
+    expect(stored?.deletedAt).toBeNull();
+    expect(stored?.version).toBe(1);
+    expect(stored?.updatedAt.toISOString()).toBe(SEEDED_AT);
+  });
+});
