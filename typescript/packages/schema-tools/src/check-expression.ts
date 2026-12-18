@@ -41,8 +41,9 @@ function tokenize(expression: string): Token[] {
     const c = s[i];
     if (/\s/.test(c)) i++;
     else if (c === "-" && s[i + 1] === "-") {
-      const end = s.indexOf("\n", i);
-      i = end < 0 ? s.length : end + 1;
+      // A line comment ends at a line feed or a carriage return; a following \n is white space.
+      const rest = s.slice(i).search(/[\r\n]/);
+      i = rest < 0 ? s.length : i + rest + 1;
     } else if (c === "/" && s[i + 1] === "*") {
       let depth = 0;
       while (i < s.length) {
@@ -95,6 +96,9 @@ function tokenize(expression: string): Token[] {
 /** Words a type name may continue with: double precision, timestamp with time zone. */
 const TYPE_WORDS = new Set(["precision", "varying", "with", "without", "time", "zone"]);
 
+/** Words that end a LIKE pattern operand before an ESCAPE clause could start. */
+const LIKE_BOUNDARY = new Set(["and", "or", "escape", "case", "when", "then", "else", "end", "is", "in", "between"]);
+
 /**
  * Every column reference in the expression, in order, duplicates included.
  * keywords: lower-case words that are never a column when unquoted.
@@ -138,6 +142,27 @@ export function checkExpressionColumns(expression: string, keywords: Set<string>
     }
   };
 
+  // True when the unquoted word escape at k starts the ESCAPE clause of a LIKE, ILIKE or
+  // SIMILAR TO pattern: a pattern operand comes before it at the same depth, and an operand follows.
+  const isLikeEscape = (k: number): boolean => {
+    const next = tokens[k + 1];
+    if (!next || (next.kind === "op" && next.text !== "(")) return false;
+    let depth = 0;
+    for (let j = k - 1; j >= 0; j--) {
+      if (isOp(j, ")")) depth++;
+      else if (isOp(j, "(")) {
+        if (depth === 0) return false;
+        depth--;
+      } else if (depth === 0) {
+        const w = word(j);
+        const like = w === "like" || w === "ilike" || (w === "to" && word(j - 1) === "similar");
+        if (like) return j < k - 1;
+        if (isOp(j, ",") || (w !== undefined && LIKE_BOUNDARY.has(w))) return false;
+      }
+    }
+    return false;
+  };
+
   for (let k = 0; k < tokens.length; k++) {
     const t = tokens[k];
     if (t.kind === "op" && t.text === "::") skipType(k + 1);
@@ -145,10 +170,15 @@ export function checkExpressionColumns(expression: string, keywords: Set<string>
       // A typed literal: timestamp with time zone '2020-01-01', AT TIME ZONE 'UTC'.
       let j = k - 1;
       while (word(j) !== undefined && TYPE_WORDS.has(word(j)!)) skip.add(j--);
-      if (word(j) !== undefined) skip.add(j);
+      if (word(j) !== undefined) {
+        skip.add(j);
+        // national character varying 'x', national char 'x'.
+        if ((word(j) === "character" || word(j) === "char") && word(j - 1) === "national") skip.add(j - 1);
+      }
     } else if (t.kind === "ident" && !t.quoted) {
       const w = word(k)!;
       if (w === "as") skipType(k + 1);
+      else if (w === "escape" && isLikeEscape(k)) skip.add(k);
       else if (w === "collate") skipName(k + 1);
       else if (w === "at" && word(k + 1) === "time" && word(k + 2) === "zone") skip.add(k).add(k + 1).add(k + 2);
       else if (w === "extract" && isOp(k + 1, "(") && word(k + 2) !== undefined) skip.add(k + 2);
