@@ -40,6 +40,11 @@ export interface SchemaEntity {
   uniques?: SchemaUnique[];
   created_at?: boolean;
   updated_at?: boolean;
+  /**
+   * Rows are inserted and read, never updated or deleted, so the entity has
+   * no updated_at. Only the boolean true turns this on.
+   */
+  appendOnly?: boolean;
 }
 
 export interface SchemaRelationship {
