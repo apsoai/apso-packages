@@ -211,6 +211,12 @@ function destinationWithSignerError(error: Error): KafkaDestination {
   return new KafkaDestination();
 }
 
+function moduleNotFound(message: string): Error & { code?: string } {
+  const err = new Error(message) as Error & { code?: string };
+  err.code = 'MODULE_NOT_FOUND';
+  return err;
+}
+
 function signerNotFound(): Error {
   const err = new Error(
     "Cannot find module 'aws-msk-iam-sasl-signer-js' from 'kafka.destination.ts'",
@@ -385,6 +391,67 @@ describe('KafkaDestination auth (EVENTS_KAFKA_AUTH)', () => {
     expect(error).toBeInstanceOf(Error);
     expect((error as Error).message).toContain('Unexpected token in signer');
     expect((error as Error).message).not.toContain(
+      'npm install aws-msk-iam-sasl-signer-js',
+    );
+    expectNoClientActivity();
+  });
+it('[116.1] reports the install command when the signer package is absent', async () => {
+    process.env.EVENTS_KAFKA_AUTH = 'msk-iam';
+    process.env.AWS_REGION = 'us-east-1';
+    const destination = destinationWithSignerError(
+      moduleNotFound(
+        "Cannot find module 'aws-msk-iam-sasl-signer-js' from 'kafka.destination.ts'",
+      ),
+    );
+
+    await expect(destination.send(pendingEvent())).rejects.toThrow(
+      'npm install aws-msk-iam-sasl-signer-js',
+    );
+    expectNoClientActivity();
+  });
+
+  it('[116.2] keeps the original error when a dependency of the signer is absent', async () => {
+    process.env.EVENTS_KAFKA_AUTH = 'msk-iam';
+    process.env.AWS_REGION = 'us-east-1';
+    const message =
+      "Cannot find module '@aws-sdk/credential-providers'\nRequire stack:\n- /app/node_modules/aws-msk-iam-sasl-signer-js/dist/cjs/index.js";
+    const originalError = moduleNotFound(message);
+    const destination = destinationWithSignerError(originalError);
+
+    await expect(destination.send(pendingEvent())).rejects.toBe(originalError);
+    expect(originalError.code).toBe('MODULE_NOT_FOUND');
+    expect(originalError.message).toBe(message);
+    expect(originalError.message).not.toContain(
+      'npm install aws-msk-iam-sasl-signer-js',
+    );
+    expectNoClientActivity();
+  });
+
+  it('[116.3] reports the install command for the Node message format with a require stack', async () => {
+    process.env.EVENTS_KAFKA_AUTH = 'msk-iam';
+    process.env.AWS_REGION = 'us-east-1';
+    const destination = destinationWithSignerError(
+      moduleNotFound(
+        "Cannot find module 'aws-msk-iam-sasl-signer-js'\nRequire stack:\n- /app/node_modules/@apso/domain-events/dist/destinations/kafka.destination.js",
+      ),
+    );
+
+    await expect(destination.send(pendingEvent())).rejects.toThrow(
+      'npm install aws-msk-iam-sasl-signer-js',
+    );
+    expectNoClientActivity();
+  });
+
+  it('[116.4] keeps the original error when the first line names the signer only as the caller', async () => {
+    process.env.EVENTS_KAFKA_AUTH = 'msk-iam';
+    process.env.AWS_REGION = 'us-east-1';
+    const originalError = moduleNotFound(
+      "Cannot find module '@aws-sdk/credential-providers' from 'aws-msk-iam-sasl-signer-js'",
+    );
+    const destination = destinationWithSignerError(originalError);
+
+    await expect(destination.send(pendingEvent())).rejects.toBe(originalError);
+    expect(originalError.message).not.toContain(
       'npm install aws-msk-iam-sasl-signer-js',
     );
     expectNoClientActivity();
