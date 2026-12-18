@@ -77,6 +77,7 @@ import { MCP_AUTH, McpAuth } from '@apso/mcp';
   useFactory: (guard: AuthGuard): McpAuth => ({
     authorizationServers: ['https://your-tenant.auth0.com/'],
     resource: process.env.MCP_RESOURCE_URL, // https://api.example.com/mcp
+    scopesSupported: ['notes:read', 'notes:write'], // the scopes a client requests at sign-in
     verify: (req) => guard.authenticate(req), // the same check your API runs
   }),
 }
@@ -84,7 +85,7 @@ import { MCP_AUTH, McpAuth } from '@apso/mcp';
 
 With that in place:
 
-- A request to `/mcp` without a valid token gets `401` with `WWW-Authenticate: Bearer resource_metadata="..."`. That response is what makes a client start sign-in.
+- A request to `/mcp` without a valid token gets `401` with `WWW-Authenticate: Bearer resource_metadata="..."`. That response is what makes a client start sign-in. When `scopesSupported` is set, the challenge also carries `scope="notes:read notes:write"` and clients request those scopes at sign-in, so list only the scopes a client should ask for. Entries that are not valid scope tokens (an empty string, or one with a space, a double quote or a backslash) are left out.
 - `/.well-known/oauth-protected-resource/mcp` (and the root form) serve the metadata that names your identity provider ([RFC 9728](https://www.rfc-editor.org/rfc/rfc9728)).
 - Every request to `/mcp`, including listing tools, needs a valid token.
 
@@ -153,5 +154,5 @@ An MCP client that runs in a browser on another origin needs the endpoint to ans
 ## Limits
 
 - Without `MCP_AUTH` and `MCP_INTERNAL_AUTH`, listing tools is open, like the OpenAPI document it is built from. Calling a tool is always checked by the route's guards.
-- Scopes are not checked yet: a signed-in user's agent can do what the user can.
+- Scopes are advertised in the metadata and the 401 challenge, but `verify` still decides access: a signed-in user's agent can do what the user can.
 - Express only.
