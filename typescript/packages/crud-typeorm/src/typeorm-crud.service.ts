@@ -517,7 +517,8 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
    * deleted answers 200 and is left as it is (nestjsx 4.6 behavior): the
    * restore matches only a row whose delete-date column has a value, so a
    * live row is not written and keeps its @UpdateDateColumn and
-   * @VersionColumn values (#118).
+   * @VersionColumn values (#118). If the entity metadata read fails, the
+   * error rejects the transaction, so no row is restored or read again (#134).
    */
   async recoverOne(req: ParsedRequest): Promise<RecoverOneResponse<T>> {
     const isPostgrest = req.parsed.dialect === 'postgrest';
@@ -540,16 +541,13 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
    * Criteria for restore(): the row's primary key and, when the entity has a
    * @DeleteDateColumn, a non-null delete date, so a live row is not updated.
    * The decision is made in SQL because the caller's fields can leave the
-   * delete-date column out of `found` (#118).
+   * delete-date column out of `found` (#118). The metadata is read first and
+   * a read error is not caught: without it the guard would be lost, so the
+   * error stops the recover before restore() runs (#134).
    */
   protected restoreCriteria(found: T): Record<string, any> {
+    const deleteDateColumn: { propertyName: string } | undefined = this.repository.metadata.deleteDateColumn;
     const criteria = this.primaryKeyValues(found);
-    let deleteDateColumn: { propertyName: string } | undefined;
-    try {
-      deleteDateColumn = this.repository.metadata.deleteDateColumn;
-    } catch {
-      deleteDateColumn = undefined;
-    }
     if (deleteDateColumn) criteria[deleteDateColumn.propertyName] = Not(IsNull());
     return criteria;
   }

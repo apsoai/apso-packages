@@ -1007,5 +1007,55 @@ describe('TypeOrmCrudService', () => {
         delete (mockRepository as any).metadata;
       }
     });
+
+    it('[134.3] rejects the recover and runs no restore when the entity metadata read fails', async () => {
+      const row = { id: 1, name: 'kept', status: 'Active', createdAt: new Date('2026-11-13T00:00:00.000Z') };
+      (mockQueryBuilder as any).withDeleted = jest.fn().mockReturnThis();
+      (mockQueryBuilder.getOne as jest.Mock).mockResolvedValue(row);
+      const manager = {
+        createQueryBuilder: jest.fn(() => mockQueryBuilder),
+        restore: jest.fn().mockResolvedValue({ affected: 1 })
+      };
+      (mockRepository as any).manager = { transaction: (work: (m: unknown) => Promise<unknown>) => work(manager) };
+      const saved = Object.getOwnPropertyDescriptor(mockRepository, 'metadata');
+      Object.defineProperty(mockRepository, 'metadata', {
+        configurable: true,
+        get: () => {
+          throw new Error('No metadata for "TestEntity" was found.');
+        }
+      });
+      try {
+        await expect(service.recoverOne(req)).rejects.toThrow('No metadata for "TestEntity" was found.');
+        expect(mockQueryBuilder.getOne).toHaveBeenCalledTimes(1);
+        expect(manager.restore).not.toHaveBeenCalled();
+      } finally {
+        if (saved) Object.defineProperty(mockRepository, 'metadata', saved);
+        else delete (mockRepository as any).metadata;
+      }
+    });
+
+    it('[134.4] restores by primary key only when the entity has no delete-date column', async () => {
+      const row = { id: 1, name: 'kept', status: 'Active', createdAt: new Date('2026-11-13T00:00:00.000Z') };
+      (mockQueryBuilder as any).withDeleted = jest.fn().mockReturnThis();
+      (mockQueryBuilder.getOne as jest.Mock).mockResolvedValue(row);
+      const manager = {
+        createQueryBuilder: jest.fn(() => mockQueryBuilder),
+        restore: jest.fn().mockResolvedValue({ affected: 1 })
+      };
+      (mockRepository as any).manager = { transaction: (work: (m: unknown) => Promise<unknown>) => work(manager) };
+      (mockRepository as any).metadata = {
+        name: 'TestEntity',
+        primaryColumns: [{ propertyName: 'id', getEntityValue: (e: any) => e.id }]
+      };
+      try {
+        await service.recoverOne(req);
+        expect(manager.restore).toHaveBeenCalledTimes(1);
+        const criteria = manager.restore.mock.calls[0][1];
+        expect(JSON.stringify(criteria)).toBe('{"id":1}');
+        expect(Object.keys(criteria)).toEqual(['id']);
+      } finally {
+        delete (mockRepository as any).metadata;
+      }
+    });
   });
 });
