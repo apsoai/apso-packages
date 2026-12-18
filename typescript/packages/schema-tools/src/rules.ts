@@ -188,16 +188,19 @@ export const rules: Rule[] = [
 
   rule("ENTITY_TABLE_COLLISION", "error", (schema, report) => {
     // Pairwise: each later entity is reported once, against the first earlier
-    // entity whose table or case-folded name it shares. Exact duplicates are
-    // DUPLICATE_ENTITY_NAME's case.
+    // entity with a different name whose table or case-folded name it shares.
+    // An exact duplicate is DUPLICATE_ENTITY_NAME's case, so it is never
+    // compared with its own name, but it stays in the set that later entities
+    // are compared with.
     const table = (e: SchemaEntity) =>
       typeof e.table === "string" && e.table ? tableName(e) : snakeCase(e.name);
     const seen: SchemaEntity[] = [];
     for (const b of entitiesOf(schema)) {
       if (typeof b.name !== "string" || !IDENTIFIER.test(b.name)) continue;
-      if (seen.some((a) => a.name === b.name)) continue;
       const bTable = table(b).toLowerCase();
-      const a = seen.find((x) => x.name.toLowerCase() === b.name.toLowerCase() || table(x).toLowerCase() === bTable);
+      const a = seen.find(
+        (x) => x.name !== b.name && (x.name.toLowerCase() === b.name.toLowerCase() || table(x).toLowerCase() === bTable)
+      );
       seen.push(b);
       if (!a) continue;
       const shared = table(a).toLowerCase() === bTable;
