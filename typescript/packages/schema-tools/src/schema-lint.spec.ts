@@ -333,6 +333,77 @@ describe("ENTITY_TABLE_COLLISION", () => {
     expect(found[0].message).toMatch(/Rename one entity or give one a distinct "table"/);
   });
 
+  test("[114.1] reports a later entity that shares a table with the second copy of an exact duplicate", () => {
+    const issues = lintSchema({
+      entities: [withTable("Contact", "contact"), withTable("Contact", "contact_archive"), withTable("Person", "contact_archive")],
+      relationships: [],
+    }).issues;
+    expect(issues.filter((i) => i.rule === "DUPLICATE_ENTITY_NAME").map((i) => i.entity)).toEqual(["Contact"]);
+    const found = issues.filter((i) => i.rule === "ENTITY_TABLE_COLLISION");
+    expect(found.map((i) => i.entity)).toEqual(["Person"]);
+    expect(found[0].message).toContain('"Contact"');
+    expect(found[0].message).toContain('"Person"');
+    expect(found[0].message).toContain('table "contact_archive"');
+    expect(found[0].message).toMatch(/Rename one entity or give one a distinct "table"/);
+  });
+
+  test("[114.2] reports no ENTITY_TABLE_COLLISION for the exact duplicate itself", () => {
+    const issues = lintSchema({
+      entities: [withTable("Contact", "contact"), withTable("Contact", "contact_archive")],
+      relationships: [],
+    }).issues;
+    expect(issues.filter((i) => i.rule === "DUPLICATE_ENTITY_NAME").map((i) => i.entity)).toEqual(["Contact"]);
+    expect(issues.filter((i) => i.rule === "ENTITY_TABLE_COLLISION")).toEqual([]);
+  });
+
+  test("[114.3] reports nothing for a later entity with a distinct table after an exact duplicate", () => {
+    const found = collisions({
+      entities: [withTable("Contact", "contact"), withTable("Contact", "contact_archive"), entity("Person")],
+      relationships: [],
+    });
+    expect(found).toEqual([]);
+  });
+
+  test("[114.4] reports a letter-case variant once when an exact duplicate comes before it", () => {
+    const issues = lintSchema({
+      entities: [withTable("Contact", "contact"), withTable("Contact", "contact_archive"), withTable("contact", "contact_archive")],
+      relationships: [],
+    }).issues;
+    expect(issues.filter((i) => i.rule === "DUPLICATE_ENTITY_NAME").map((i) => i.entity)).toEqual(["Contact"]);
+    const found = issues.filter((i) => i.rule === "ENTITY_TABLE_COLLISION");
+    expect(found.map((i) => i.entity)).toEqual(["contact"]);
+    expect(found[0].message).toContain('Entities "Contact" and "contact"');
+    expect(found[0].message).toMatch(/differ only by letter case/);
+    expect(found[0].message).toMatch(/generated folders collide on a case-insensitive file system/);
+    expect(found[0].message).not.toContain("contact_archive");
+  });
+
+  test("[114.5] reports the second copy of an exact duplicate that shares a table with an earlier entity of a different name", () => {
+    const issues = lintSchema({
+      entities: [withTable("Person", "contact_archive"), withTable("Contact", "contact"), withTable("Contact", "contact_archive")],
+      relationships: [],
+    }).issues;
+    expect(issues.filter((i) => i.rule === "DUPLICATE_ENTITY_NAME").map((i) => i.entity)).toEqual(["Contact"]);
+    const found = issues.filter((i) => i.rule === "ENTITY_TABLE_COLLISION");
+    expect(found.map((i) => i.entity)).toEqual(["Contact"]);
+    expect(found[0].message).toContain('"Person"');
+    expect(found[0].message).toContain('"Contact"');
+    expect(found[0].message).toContain('table "contact_archive"');
+  });
+
+  test("[114.6] reports a later entity once when two copies of an exact duplicate share its table", () => {
+    const issues = lintSchema({
+      entities: [withTable("Contact", "contact"), withTable("Contact", "contact"), withTable("Person", "contact")],
+      relationships: [],
+    }).issues;
+    expect(issues.filter((i) => i.rule === "DUPLICATE_ENTITY_NAME").map((i) => i.entity)).toEqual(["Contact"]);
+    const found = issues.filter((i) => i.rule === "ENTITY_TABLE_COLLISION");
+    expect(found.map((i) => i.entity)).toEqual(["Person"]);
+    expect(found[0].message).toContain('"Contact"');
+    expect(found[0].message).toContain('"Person"');
+    expect(found[0].message).toContain('table "contact"');
+  });
+
   test("ignores entities with invalid names and non-string tables without throwing", () => {
     const schema = { entities: [entity("Member"), { ...entity("Other"), table: 42 }, entity("")], relationships: [] } as unknown as Schema;
     const check = rules.find((r) => r.id === "ENTITY_TABLE_COLLISION")!.check;
