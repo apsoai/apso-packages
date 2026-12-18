@@ -2,10 +2,31 @@ import { IncomingMessage, ServerResponse } from 'http';
 import { Socket } from 'net';
 import { INestApplication } from '@nestjs/common';
 import { ModulesContainer } from '@nestjs/core';
-import { ApiExtension, OpenAPIObject } from '@nestjs/swagger';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+
+/**
+ * Minimal structural OpenAPI 3 document shape accepted by toolsFromDocument and
+ * mountMcp. Structurally compatible with `@nestjs/swagger`'s `OpenAPIObject`
+ * without emitting a `@nestjs/swagger` type import into `dist/index.d.ts`.
+ */
+export interface OpenApiDocument {
+  openapi?: string;
+  info?: {
+    title?: string;
+    description?: string;
+    version?: string;
+  };
+  paths?: Record<string, any>;
+  components?: {
+    schemas?: Record<string, any>;
+  };
+  servers?: any[];
+  security?: any[];
+  tags?: any[];
+  externalDocs?: any;
+}
 
 /** OpenAPI extension key that marks an operation as an MCP tool. */
 export const MCP_EXTENSION = 'x-apso-mcp';
@@ -19,13 +40,27 @@ export interface McpToolOptions {
   destructive?: boolean;
 }
 
+function loadApiExtension(): (key: string, properties: unknown) => MethodDecorator {
+  try {
+    // @nestjs/swagger is an optional peer dependency so npm does not auto-select
+    // @nestjs/swagger@11 for NestJS 9/10 consumers that do not declare it.
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    return require('@nestjs/swagger').ApiExtension;
+  } catch (err: any) {
+    if (err?.code === 'MODULE_NOT_FOUND' && String(err?.message ?? '').includes('@nestjs/swagger')) {
+      throw new Error('@McpTool requires @nestjs/swagger to be installed.');
+    }
+    throw err;
+  }
+}
+
 /**
  * Expose a controller route as an MCP tool. The tool is the route: a call
  * runs through the app's HTTP pipeline, so guards, pipes and filters apply
  * exactly as they do for a REST caller.
  */
 export const McpTool = (options: McpToolOptions = {}): MethodDecorator =>
-  ApiExtension(MCP_EXTENSION, options) as MethodDecorator;
+  loadApiExtension()(MCP_EXTENSION, options) as MethodDecorator;
 
 export interface McpRouteTool {
   name: string;
@@ -151,7 +186,7 @@ const NOT_FORWARDED = new Set([
 ]);
 
 /** Replace every $ref with the schema it points to; MCP clients get one self-contained schema. */
-const inline = (document: OpenAPIObject, node: any, seen: string[] = []): any => {
+const inline = (document: OpenApiDocument, node: any, seen: string[] = []): any => {
   if (Array.isArray(node)) return node.map((item) => inline(document, item, seen));
   if (!node || typeof node !== 'object') return node;
   if (typeof node.$ref === 'string') {
@@ -164,7 +199,7 @@ const inline = (document: OpenAPIObject, node: any, seen: string[] = []): any =>
 };
 
 /** Build the tool list from the routes marked with @McpTool in an OpenAPI document. */
-export function toolsFromDocument(document: OpenAPIObject): McpRouteTool[] {
+export function toolsFromDocument(document: OpenApiDocument): McpRouteTool[] {
   const tools: McpRouteTool[] = [];
   for (const [path, item] of Object.entries(document.paths ?? {})) {
     for (const method of METHODS) {
@@ -359,7 +394,7 @@ function metadataUrl(resource: URL): string {
  * also served at `<path>/internal`, where that check decides who may call. An
  * app with that check and no OAuth sign-in serves the internal address only.
  */
-export function mountMcp(app: INestApplication, document: OpenAPIObject, options: McpOptions = {}): McpRouteTool[] {
+export function mountMcp(app: INestApplication, document: OpenApiDocument, options: McpOptions = {}): McpRouteTool[] {
   const tools = toolsFromDocument(document);
   if (tools.length === 0) return tools;
   const dispatch = app.getHttpAdapter().getInstance();

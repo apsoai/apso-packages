@@ -1,6 +1,6 @@
 {
   "name": "@apso/logging",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Request logging for Apso NestJS services: one JSON line per request that says who called, a request id on every line, and a quiet start-up.",
   "license": "Apache-2.0",
   "author": "Apso",
@@ -16,7 +16,7 @@
     "lint": "tsc -p tsconfig.json --noEmit"
   },
   "peerDependencies": {
-    "@nestjs/common": "^9.0.0 || ^10.0.0"
+    "@nestjs/common": "^9.0.0 || ^10.0.0 || ^11.0.0"
   },
   "devDependencies": {
     "@nestjs/common": "^10.0.0",

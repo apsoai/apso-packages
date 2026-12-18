@@ -318,5 +318,110 @@ describe('Crud Decorator', () => {
       const metadata = Reflect.getMetadata('CRUD_OPTIONS_METADATA', TestController);
       expect(metadata.model.type.name).toBe('TestEntity');
     });
+
+    it('should work when optional @nestjs/swagger peer is not installed', () => {
+      jest.isolateModules(() => {
+        jest.doMock('@nestjs/swagger', () => {
+          const err: any = new Error("Cannot find module '@nestjs/swagger'");
+          err.code = 'MODULE_NOT_FOUND';
+          throw err;
+        });
+
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const { Crud: CrudWithoutSwagger } = require('./crud.decorator');
+
+        @CrudWithoutSwagger({ model: { type: TestEntity } })
+        class NoSwaggerController {
+          getMany() { return Promise.resolve({ data: [] }); }
+        }
+
+        expect(Reflect.getMetadata('CRUD_CONTROLLER_METADATA', NoSwaggerController)).toBe(true);
+        expect(Reflect.getMetadata('method', NoSwaggerController.prototype.getMany)).toBeDefined();
+      });
+    });
+
+    it('compiles in a consumer with skipLibCheck: false and no @nestjs/swagger or @nestjs/typeorm installed', () => {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const fs = require('fs');
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const os = require('os');
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const path = require('path');
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const { execFileSync } = require('child_process');
+
+      const pkgDir = path.resolve(__dirname, '..');
+      const wsDir = path.resolve(pkgDir, '..', '..');
+      const nm = path.join(wsDir, 'node_modules');
+      const tsc = path.join(nm, '.bin', 'tsc');
+
+      const pkgs = ['crud-core', 'crud-request', 'postgrest-request', 'crud-typeorm', 'crud'];
+      for (const dir of pkgs) {
+        const p = path.join(wsDir, 'packages', dir);
+        if (!fs.existsSync(path.join(p, 'dist', 'index.d.ts'))) {
+          execFileSync(tsc, ['-p', path.join(p, 'tsconfig.json')], { stdio: 'pipe' });
+        }
+      }
+
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'apso-crud-dts-'));
+      try {
+        const tmpNm = path.join(tmp, 'node_modules');
+        fs.mkdirSync(tmpNm);
+        for (const entry of fs.readdirSync(nm)) {
+          if (entry === '@apso') continue;
+          if (entry === '@nestjs') {
+            fs.mkdirSync(path.join(tmpNm, '@nestjs'));
+            for (const sub of fs.readdirSync(path.join(nm, '@nestjs'))) {
+              if (sub === 'swagger' || sub === 'typeorm') continue;
+              fs.symlinkSync(path.join(nm, '@nestjs', sub), path.join(tmpNm, '@nestjs', sub));
+            }
+          } else {
+            fs.symlinkSync(path.join(nm, entry), path.join(tmpNm, entry));
+          }
+        }
+
+        fs.mkdirSync(path.join(tmpNm, '@apso'));
+        for (const dir of pkgs) {
+          const src = path.join(wsDir, 'packages', dir);
+          const dst = path.join(tmpNm, '@apso', dir);
+          fs.mkdirSync(dst, { recursive: true });
+          fs.copyFileSync(path.join(src, 'package.json'), path.join(dst, 'package.json'));
+          fs.cpSync(path.join(src, 'dist'), path.join(dst, 'dist'), { recursive: true });
+        }
+
+        fs.writeFileSync(
+          path.join(tmp, 'tsconfig.json'),
+          JSON.stringify({
+            compilerOptions: {
+              target: 'ES2020',
+              module: 'commonjs',
+              moduleResolution: 'node',
+              strict: true,
+              skipLibCheck: false,
+              experimentalDecorators: true,
+              emitDecoratorMetadata: true,
+              types: ['node'],
+            },
+            include: ['consumer.ts'],
+          }),
+        );
+        fs.writeFileSync(
+          path.join(tmp, 'consumer.ts'),
+          [
+            "import { Crud, CrudControllerBase, TypeOrmCrudService } from '@apso/crud';",
+            'class Item { id!: number; }',
+            '@Crud({ model: { type: Item } })',
+            'class ItemController extends CrudControllerBase<Item> {',
+            '  constructor(public readonly service: TypeOrmCrudService<Item>) { super(); }',
+            '}',
+            'export const check = [ItemController, TypeOrmCrudService];',
+          ].join('\n'),
+        );
+
+        execFileSync(tsc, ['--noEmit', '-p', path.join(tmp, 'tsconfig.json')], { stdio: 'pipe' });
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    }, 15000);
   });
 });
