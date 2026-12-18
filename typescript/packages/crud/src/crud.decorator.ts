@@ -20,7 +20,6 @@ import {
   SetMetadata
 } from '@nestjs/common';
 import { findOverride, ParsedRequest, BaseRouteName } from './nestjsx-compat';
-import { ApiTags, ApiOperation, ApiResponse, ApiParam, ApiQuery, ApiBody } from '@nestjs/swagger';
 import {
   CrudControllerOptions,
   CRUD_OPTIONS_METADATA,
@@ -30,6 +29,44 @@ import {
 import { getMetadataArgsStorage } from 'typeorm';
 import { CrudRequestInterceptor } from './crud-request.interceptor';
 import { isPostgrestOnly, onAcceptedDialectsChange } from './dialect';
+
+type SwaggerDecorator = (...args: any[]) => any;
+
+interface SwaggerDecorators {
+  ApiTags: SwaggerDecorator;
+  ApiOperation: SwaggerDecorator;
+  ApiResponse: SwaggerDecorator;
+  ApiParam: SwaggerDecorator;
+  ApiQuery: SwaggerDecorator;
+  ApiBody: SwaggerDecorator;
+}
+
+const noopDecorator: SwaggerDecorator = () => () => {};
+const NOOP_SWAGGER: SwaggerDecorators = {
+  ApiTags: noopDecorator,
+  ApiOperation: noopDecorator,
+  ApiResponse: noopDecorator,
+  ApiParam: noopDecorator,
+  ApiQuery: noopDecorator,
+  ApiBody: noopDecorator,
+};
+
+function loadSwagger(): SwaggerDecorators {
+  try {
+    // @nestjs/swagger is an optional peer dependency so apps without Swagger
+    // (and NestJS 9/10 consumers that do not declare it) are not broken by npm
+    // auto-selecting @nestjs/swagger@11.
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    return require('@nestjs/swagger');
+  } catch (err: any) {
+    if (err?.code === 'MODULE_NOT_FOUND' && String(err?.message ?? '').includes('@nestjs/swagger')) {
+      return NOOP_SWAGGER;
+    }
+    throw err;
+  }
+}
+
+const { ApiTags, ApiOperation, ApiResponse, ApiParam, ApiQuery, ApiBody } = loadSwagger();
 
 /**
  * Main CRUD decorator that configures a controller class for CRUD operations

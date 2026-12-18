@@ -482,4 +482,33 @@ describe('@apso/mcp with an internal and an external address', () => {
       await app.close();
     }
   });
+
+  it('loads without @nestjs/swagger and reports a clear error if @McpTool is called without it', () => {
+    jest.isolateModules(() => {
+      jest.doMock('@nestjs/swagger', () => {
+        const err: any = new Error("Cannot find module '@nestjs/swagger'");
+        err.code = 'MODULE_NOT_FOUND';
+        throw err;
+      });
+
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const mcp = require('./index');
+      const tools = mcp.toolsFromDocument({
+        openapi: '3.0.0',
+        info: { title: 'Test', version: '1.0' },
+        paths: {
+          '/ping': {
+            get: {
+              operationId: 'ping',
+              summary: 'Ping',
+              [mcp.MCP_EXTENSION]: {},
+              responses: {},
+            },
+          },
+        },
+      });
+      expect(tools.map((t: any) => t.name)).toEqual(['ping']);
+      expect(() => mcp.McpTool()).toThrow('@McpTool requires @nestjs/swagger to be installed.');
+    });
+  });
 });

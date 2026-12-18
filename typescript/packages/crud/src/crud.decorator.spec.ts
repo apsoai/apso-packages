@@ -318,5 +318,26 @@ describe('Crud Decorator', () => {
       const metadata = Reflect.getMetadata('CRUD_OPTIONS_METADATA', TestController);
       expect(metadata.model.type.name).toBe('TestEntity');
     });
+
+    it('should work when optional @nestjs/swagger peer is not installed', () => {
+      jest.isolateModules(() => {
+        jest.doMock('@nestjs/swagger', () => {
+          const err: any = new Error("Cannot find module '@nestjs/swagger'");
+          err.code = 'MODULE_NOT_FOUND';
+          throw err;
+        });
+
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const { Crud: CrudWithoutSwagger } = require('./crud.decorator');
+
+        @CrudWithoutSwagger({ model: { type: TestEntity } })
+        class NoSwaggerController {
+          getMany() { return Promise.resolve({ data: [] }); }
+        }
+
+        expect(Reflect.getMetadata('CRUD_CONTROLLER_METADATA', NoSwaggerController)).toBe(true);
+        expect(Reflect.getMetadata('method', NoSwaggerController.prototype.getMany)).toBeDefined();
+      });
+    });
   });
 });

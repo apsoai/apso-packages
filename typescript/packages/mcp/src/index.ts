@@ -2,7 +2,7 @@ import { IncomingMessage, ServerResponse } from 'http';
 import { Socket } from 'net';
 import { INestApplication } from '@nestjs/common';
 import { ModulesContainer } from '@nestjs/core';
-import { ApiExtension, OpenAPIObject } from '@nestjs/swagger';
+import type { OpenAPIObject } from '@nestjs/swagger';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -19,13 +19,27 @@ export interface McpToolOptions {
   destructive?: boolean;
 }
 
+function loadApiExtension(): (key: string, properties: unknown) => MethodDecorator {
+  try {
+    // @nestjs/swagger is an optional peer dependency so npm does not auto-select
+    // @nestjs/swagger@11 for NestJS 9/10 consumers that do not declare it.
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    return require('@nestjs/swagger').ApiExtension;
+  } catch (err: any) {
+    if (err?.code === 'MODULE_NOT_FOUND' && String(err?.message ?? '').includes('@nestjs/swagger')) {
+      throw new Error('@McpTool requires @nestjs/swagger to be installed.');
+    }
+    throw err;
+  }
+}
+
 /**
  * Expose a controller route as an MCP tool. The tool is the route: a call
  * runs through the app's HTTP pipeline, so guards, pipes and filters apply
  * exactly as they do for a REST caller.
  */
 export const McpTool = (options: McpToolOptions = {}): MethodDecorator =>
-  ApiExtension(MCP_EXTENSION, options) as MethodDecorator;
+  loadApiExtension()(MCP_EXTENSION, options) as MethodDecorator;
 
 export interface McpRouteTool {
   name: string;

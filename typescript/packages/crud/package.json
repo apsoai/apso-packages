@@ -46,6 +46,14 @@
     "reflect-metadata": "^0.1.13 || ^0.2.0",
     "rxjs": "^7.8.1"
   },
+  "peerDependenciesMeta": {
+    "@nestjs/swagger": {
+      "optional": true
+    },
+    "@nestjs/typeorm": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@nestjs/testing": "^10.0.0",
     "@types/jest": "^29.4.0",

@@ -140,23 +140,170 @@ pin_siblings() { # <package dir>
   ' )
 }
 
+# Track npm publish outcomes within a single prepare() run (newline-separated,
+# bash 3.2+ compatible so local macOS tests match Linux CI).
+FAILED_NPM_PKGS="${FAILED_NPM_PKGS:-}"
+PUBLISHED_NPM_VERSIONS="${PUBLISHED_NPM_VERSIONS:-}"
+
+record_failed_npm() { # <npm-name>
+  [ -n "$1" ] || return 0
+  if [ -z "$FAILED_NPM_PKGS" ]; then FAILED_NPM_PKGS="$1"
+  elif ! grep -Fqx "$1" <<<"$FAILED_NPM_PKGS"; then FAILED_NPM_PKGS="${FAILED_NPM_PKGS}"$'\n'"$1"; fi
+}
+record_published_npm() { # <npm-name> <version>
+  [ -n "$1" ] && [ -n "$2" ] || return 0
+  if [ -z "$PUBLISHED_NPM_VERSIONS" ]; then PUBLISHED_NPM_VERSIONS="$1=$2"
+  else PUBLISHED_NPM_VERSIONS="${PUBLISHED_NPM_VERSIONS}"$'\n'"$1=$2"; fi
+}
+
+# Verify PKGS lists every workspace npm package after all workspace @apso/*
+# packages it depends on, so dependencies always build and publish first.
+verify_pkg_order() {
+  local all_names="" seen="" entry ID PATH_ PREFIX TYPE NPM_NAME dep
+  for entry in "${PKGS[@]}"; do
+    IFS='|' read -r ID PATH_ PREFIX TYPE NPM_NAME <<<"$entry"
+    [ "$TYPE" = npm ] || continue
+    all_names="${all_names}${NPM_NAME}"$'\n'
+  done
+  for entry in "${PKGS[@]}"; do
+    IFS='|' read -r ID PATH_ PREFIX TYPE NPM_NAME <<<"$entry"
+    [ "$TYPE" = npm ] || continue
+    [ -f "$PATH_/package.json" ] || continue
+    while IFS= read -r dep; do
+      [ -n "$dep" ] || continue
+      if grep -Fqx "$dep" <<<"$all_names" && ! grep -Fqx "$dep" <<<"$seen"; then
+        echo "::error::PKGS order violation: $NPM_NAME depends on $dep, which does not appear earlier in PKGS" >&2
+        return 1
+      fi
+    done < <(node -e '
+      const fs = require("fs");
+      const pkg = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+      for (const dep of Object.keys(pkg.dependencies || {})) {
+        if (dep.startsWith("@apso/")) console.log(dep);
+      }
+    ' "$PATH_/package.json")
+    seen="${seen}${NPM_NAME}"$'\n'
+  done
+}
+
+# Return 0 if exact semver <version> satisfies <range> (exact, ^, ~, or semver).
+semver_satisfies() { # <version> <range>
+  node -e '
+    const [ver, range] = process.argv.slice(1);
+    const parse = (s) => {
+      const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(s.trim());
+      return m ? m.slice(1).map(Number) : null;
+    };
+    const cmp = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+    const v = parse(ver);
+    if (!v) process.exit(1);
+    const r = range.trim();
+    if (parse(r)) process.exit(cmp(v, parse(r)) === 0 ? 0 : 1);
+    if (r.startsWith("^") && parse(r.slice(1))) {
+      const b = parse(r.slice(1));
+      const upper = b[0] > 0 ? [b[0] + 1, 0, 0] : b[1] > 0 ? [0, b[1] + 1, 0] : [0, 0, b[2] + 1];
+      process.exit(cmp(v, b) >= 0 && cmp(v, upper) < 0 ? 0 : 1);
+    }
+    if (r.startsWith("~") && parse(r.slice(1))) {
+      const b = parse(r.slice(1));
+      const upper = [b[0], b[1] + 1, 0];
+      process.exit(cmp(v, b) >= 0 && cmp(v, upper) < 0 ? 0 : 1);
+    }
+    try {
+      const semver = require("./typescript/node_modules/semver");
+      process.exit(semver.satisfies(ver, r) ? 0 : 1);
+    } catch {
+      process.exit(1);
+    }
+  ' "$1" "$2"
+}
+
+# Fail fast if any @apso/* dependency in <path>/package.json failed earlier in this run.
+check_failed_deps() { # <path> <id> <name> <version>
+  local path="$1" id="$2" name="$3" v="$4" dep
+  [ -n "$FAILED_NPM_PKGS" ] || return 0
+  while IFS= read -r dep; do
+    [ -n "$dep" ] || continue
+    if grep -Fqx "$dep" <<<"$FAILED_NPM_PKGS"; then
+      echo "::error::[$id] skipping publish of $name@$v: workspace dependency $dep failed earlier in this run" >&2
+      return 1
+    fi
+  done < <(node -e '
+    const fs = require("fs");
+    const pkg = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    for (const dep of Object.keys(pkg.dependencies || {})) {
+      if (dep.startsWith("@apso/")) console.log(dep);
+    }
+  ' "$path/package.json")
+}
+
+# Verify every @apso/* dependency declared in <path>/package.json did not fail
+# in this run AND resolves to a published version (either published/verified in
+# this run or already available on npm).
+check_ts_deps() { # <path> <id> <name> <version>
+  local path="$1" id="$2" name="$3" v="$4" dep range pub_ver matched p_name p_ver
+  check_failed_deps "$path" "$id" "$name" "$v" || return 1
+  while IFS='|' read -r dep range; do
+    [ -n "$dep" ] || continue
+    matched=0
+    if [ -n "$PUBLISHED_NPM_VERSIONS" ]; then
+      while IFS='=' read -r p_name p_ver; do
+        if [ "$p_name" = "$dep" ] && semver_satisfies "$p_ver" "$range"; then
+          matched=1; break
+        fi
+      done <<<"$PUBLISHED_NPM_VERSIONS"
+    fi
+    if [ "$matched" = 0 ]; then
+      pub_ver=$(npm view "$dep@$range" version 2>/dev/null || true)
+      [ -n "$pub_ver" ] && matched=1
+    fi
+    if [ "$matched" = 0 ]; then
+      echo "::error::[$id] skipping publish of $name@$v: dependency $dep@$range is not published on npm" >&2
+      return 1
+    fi
+  done < <(node -e '
+    const fs = require("fs");
+    const pkg = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    for (const [dep, range] of Object.entries(pkg.dependencies || {})) {
+      if (dep.startsWith("@apso/")) console.log(dep + "|" + range);
+    }
+  ' "$path/package.json")
+}
+
 # --- per-package publish (return non-zero on failure) ---------------------------
 do_ts() { # <version> <path> <npm-name> <id>
   local v="$1" path="$2" name="$3" id="$4"
+  # Never publish a dependent when a workspace dependency failed earlier in this run.
+  check_failed_deps "$path" "$id" "$name" "$v" || return 1
   # Deps are built once, in dependency order, by prebuild_ts() before the loop —
   # so a package that depends on a *skipped* (unchanged) package still resolves
   # its types. Here we only re-verify this package and publish it.
   ( cd typescript && npm test -w "$name" ) || return 1
-  pin_siblings "$path" || return 1 # before npm version, which also rewrites the lockfile
-  ( cd "$path" && npm version "$v" --no-git-tag-version --allow-same-version ) || return 1
+  local pkg_backup; pkg_backup=$(mktemp)
+  cp "$path/package.json" "$pkg_backup"
+  if ! pin_siblings "$path"; then # before npm version, which also rewrites the lockfile
+    cp "$pkg_backup" "$path/package.json"; rm -f "$pkg_backup"; return 1
+  fi
+  if ! check_ts_deps "$path" "$id" "$name" "$v"; then
+    cp "$pkg_backup" "$path/package.json"; rm -f "$pkg_backup"; return 1
+  fi
+  if ! ( cd "$path" && npm version "$v" --no-git-tag-version --allow-same-version ); then
+    cp "$pkg_backup" "$path/package.json"; rm -f "$pkg_backup"; return 1
+  fi
   if npm view "$name@$v" version >/dev/null 2>&1; then
     echo "[$id] $name@$v already on npm — skip publish"
   else
     # Trusted Publishing (OIDC). Blank NODE_AUTH_TOKEN and an empty userconfig so no
     # token placeholder from setup-node can shadow OIDC (that produced E404 in apsoai/cli).
     local npmrc; npmrc=$(mktemp)
-    ( cd "$path" && NODE_AUTH_TOKEN='' NPM_CONFIG_USERCONFIG="$npmrc" npm publish --access public ) || return 1
+    if ! ( cd "$path" && NODE_AUTH_TOKEN='' NPM_CONFIG_USERCONFIG="$npmrc" npm publish --access public ); then
+      rm -f "$npmrc"
+      cp "$pkg_backup" "$path/package.json"; rm -f "$pkg_backup"
+      return 1
+    fi
+    rm -f "$npmrc"
   fi
+  rm -f "$pkg_backup"
 }
 do_py() { # <version>  (build only; the PyPI OIDC action publishes, with skip-existing)
   local v="$1" path=python/packages/domain-events
@@ -199,6 +346,7 @@ prebuild_ts() {
 
 prepare() {
   local failed=0
+  verify_pkg_order || { echo "::error::PKGS dependency order invalid — aborting release"; set_state RELEASE_FAILED 1; exit 1; }
   prebuild_ts || { echo "::error::TS prebuild failed — aborting release"; set_state RELEASE_FAILED 1; exit 1; }
   for entry in "${PKGS[@]}"; do
     IFS='|' read -r ID PATH_ PREFIX TYPE NPM_NAME <<<"$entry"
@@ -231,7 +379,9 @@ prepare() {
     local ok=1
     new=$(guard_version "$TYPE" "$NPM_NAME" "$new" "$level") || ok=0
     if [ "$ok" = 0 ]; then
-      echo "::error::[$ID] release prep failed"; failed=1; set_state "${ID}_RELEASE" false; continue
+      echo "::error::[$ID] release prep failed"; failed=1; set_state "${ID}_RELEASE" false
+      [ "$TYPE" = npm ] && record_failed_npm "$NPM_NAME"
+      continue
     fi
     echo "[$ID] releasing $new (bump: $level)"
 
@@ -245,8 +395,10 @@ prepare() {
       set_state "${ID}_RELEASE" true
       set_state "${ID}_VERSION" "$new"
       set_state "${ID}_PREFIX" "$PREFIX"
+      [ "$TYPE" = npm ] && record_published_npm "$NPM_NAME" "$new"
     else
       echo "::error::[$ID] release prep failed"; failed=1; set_state "${ID}_RELEASE" false
+      [ "$TYPE" = npm ] && record_failed_npm "$NPM_NAME"
     fi
   done
   set_state RELEASE_FAILED "$failed"
@@ -282,6 +434,8 @@ case "$PHASE" in
   prepare) prepare;;
   guard) shift; guard_version "$@";; # dry run: guard <type> <name> <version> <level>
   pin-siblings) shift; pin_siblings "$@";; # pin-siblings <package dir>
+  check-order) verify_pkg_order;;
+  check-deps) shift; check_ts_deps "$@";; # check-deps <path> <id> <name> <version>
   finalize) finalize;;
   *) echo "unknown phase: $PHASE" >&2; exit 1;;
 esac
