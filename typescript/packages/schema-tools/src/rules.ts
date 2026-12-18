@@ -662,10 +662,35 @@ export const rules: Rule[] = [
   rule("MISSING_TIMESTAMPS", "warning", (schema, report) => {
     for (const entity of entitiesOf(schema)) {
       const names = new Set(fieldsOf(entity).map((f) => f.name));
-      const missing = (["created_at", "updated_at"] as const).filter((k) => entity[k] !== true && !names.has(k));
+      const has = (k: "created_at" | "updated_at") => entity[k] === true || names.has(k);
+      if (entity.appendOnly === true) {
+        if (has("created_at")) continue;
+        report(`Append-only entity "${entity.name}" does not track created_at. Set "created_at": true.`, { entity: entity.name });
+        continue;
+      }
+      const missing = (["created_at", "updated_at"] as const).filter((k) => !has(k));
       if (missing.length === 0) continue;
       report(`Entity "${entity.name}" does not track ${missing.join(" or ")}. Set ${missing.map((k) => `"${k}": true`).join(" and ")} unless rows never change.`, {
         entity: entity.name,
+      });
+    }
+  }),
+  // No fix: removing updated_at drops a column, and a deployed service needs a
+  // migration for that (schema-migration skill).
+  rule("APPEND_ONLY_UPDATED_AT", "warning", (schema, report) => {
+    for (const entity of entitiesOf(schema)) {
+      if (entity.appendOnly !== true) continue;
+      const flag = entity.updated_at === true;
+      const field = fieldsOf(entity).some((f) => f.name === "updated_at");
+      if (!flag && !field) continue;
+      const remove = flag && field
+        ? 'Remove both "updated_at": true and the "updated_at" field.'
+        : flag
+          ? 'Remove "updated_at": true.'
+          : 'Remove the "updated_at" field.';
+      report(`Entity "${entity.name}" is appendOnly, so its rows are never updated and it needs no updated_at. ${remove}`, {
+        entity: entity.name,
+        ...(field ? { field: "updated_at" } : {}),
       });
     }
   }),

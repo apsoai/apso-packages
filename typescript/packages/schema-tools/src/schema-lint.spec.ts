@@ -598,3 +598,88 @@ describe("ManyToOne over implied inverse (#111)", () => {
     expect(errors(c!.schema as unknown as Schema)).toEqual([]);
   });
 });
+
+describe("appendOnly entities", () => {
+  const withRule = (schema: Schema, id: string) => lintSchema(schema).issues.filter((i) => i.rule === id);
+  const audit = (props: Record<string, unknown>, fields: SchemaField[] = [{ name: "action", type: "text" }]): Schema => ({
+    entities: [{ name: "AuditEvent", ...props, fields } as SchemaEntity],
+    relationships: [],
+  });
+  const updatedAtField: SchemaField = { name: "updated_at", type: "timestamptz" };
+
+  test("[109.1] lints an appendOnly entity with created_at and no updated_at without MISSING_TIMESTAMPS", () => {
+    const schema = audit({ appendOnly: true, created_at: true });
+    expect(withRule(schema, "MISSING_TIMESTAMPS")).toEqual([]);
+    expect(withRule(schema, "APPEND_ONLY_UPDATED_AT")).toEqual([]);
+  });
+
+  test("[109.2] warns when an entity sets both appendOnly and updated_at", () => {
+    const schema = audit({ appendOnly: true, created_at: true, updated_at: true });
+    const found = withRule(schema, "APPEND_ONLY_UPDATED_AT");
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ entity: "AuditEvent", severity: "warning" });
+    expect(found[0].field).toBeUndefined();
+    expect(found[0].message).toContain("AuditEvent");
+    expect(found[0].message).toContain("appendOnly");
+    expect(found[0].message).toContain('Remove "updated_at": true');
+    expect(withRule(schema, "MISSING_TIMESTAMPS")).toEqual([]);
+  });
+
+  test("[109.3] warns when an appendOnly entity has a field named updated_at", () => {
+    const schema = audit({ appendOnly: true, created_at: true }, [{ name: "action", type: "text" }, updatedAtField]);
+    const found = withRule(schema, "APPEND_ONLY_UPDATED_AT");
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ entity: "AuditEvent", severity: "warning", field: "updated_at" });
+    expect(found[0].message).toContain('Remove the "updated_at" field');
+    expect(found[0].message).not.toContain('"updated_at": true');
+  });
+
+  test("[109.4] keeps MISSING_TIMESTAMPS for an appendOnly entity without created_at", () => {
+    const found = withRule(audit({ appendOnly: true }), "MISSING_TIMESTAMPS");
+    expect(found).toHaveLength(1);
+    expect(found[0].entity).toBe("AuditEvent");
+    expect(found[0].message).toContain("created_at");
+    expect(found[0].message).not.toContain("updated_at");
+  });
+
+  test("[109.5] keeps MISSING_TIMESTAMPS for an entity with appendOnly set to false", () => {
+    const schema = audit({ appendOnly: false, created_at: true });
+    const found = withRule(schema, "MISSING_TIMESTAMPS");
+    expect(found).toHaveLength(1);
+    expect(found[0].entity).toBe("AuditEvent");
+    expect(found[0].message).toContain("updated_at");
+    expect(withRule(schema, "APPEND_ONLY_UPDATED_AT")).toEqual([]);
+  });
+
+  test("[109.6] reports one warning when an appendOnly entity has both the updated_at flag and field", () => {
+    const schema = audit({ appendOnly: true, created_at: true, updated_at: true }, [updatedAtField]);
+    const found = withRule(schema, "APPEND_ONLY_UPDATED_AT");
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ entity: "AuditEvent", field: "updated_at" });
+    expect(found[0].message).toContain('Remove both "updated_at": true and the "updated_at" field');
+  });
+
+  test("[109.7] offers no automatic fix for APPEND_ONLY_UPDATED_AT", () => {
+    const schema = audit({ appendOnly: true, created_at: true, updated_at: true }, [updatedAtField]);
+    expect(withRule(schema, "APPEND_ONLY_UPDATED_AT").map((i) => i.fixable)).toEqual([false]);
+    const { schema: fixed, applied } = fixSchema(schema);
+    expect(fixed.entities[0].updated_at).toBe(true);
+    expect(fixed.entities[0].fields!.map((f) => f.name)).toContain("updated_at");
+    expect(applied.filter((i) => i.rule === "APPEND_ONLY_UPDATED_AT")).toEqual([]);
+  });
+
+  test('[109.8] treats appendOnly set to the string "true" as not appendOnly', () => {
+    const first = audit({ appendOnly: "true", created_at: true, updated_at: true });
+    const second = audit({ appendOnly: "true", created_at: true });
+    expect(withRule(first, "APPEND_ONLY_UPDATED_AT")).toEqual([]);
+    const found = withRule(second, "MISSING_TIMESTAMPS");
+    expect(found).toHaveLength(1);
+    expect(found[0].entity).toBe("AuditEvent");
+  });
+
+  test('[109.9] accepts an appendOnly entity with "updated_at": false and a created_at field', () => {
+    const schema = audit({ appendOnly: true, updated_at: false }, [{ name: "created_at", type: "timestamptz" }]);
+    expect(withRule(schema, "MISSING_TIMESTAMPS")).toEqual([]);
+    expect(withRule(schema, "APPEND_ONLY_UPDATED_AT")).toEqual([]);
+  });
+});
