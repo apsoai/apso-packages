@@ -511,4 +511,80 @@ describe('@apso/mcp with an internal and an external address', () => {
       expect(() => mcp.McpTool()).toThrow('@McpTool requires @nestjs/swagger to be installed.');
     });
   });
+
+  it('compiles in a consumer with skipLibCheck: false and no @nestjs/swagger installed', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const os = require('os');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { execFileSync } = require('child_process');
+
+    const pkgDir = path.resolve(__dirname, '..');
+    const wsDir = path.resolve(pkgDir, '..', '..');
+    const nm = path.join(wsDir, 'node_modules');
+    const tsc = path.join(nm, '.bin', 'tsc');
+
+    if (!fs.existsSync(path.join(pkgDir, 'dist', 'index.d.ts'))) {
+      execFileSync(tsc, ['-p', path.join(pkgDir, 'tsconfig.json')], { stdio: 'pipe' });
+    }
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'apso-mcp-dts-'));
+    try {
+      const tmpNm = path.join(tmp, 'node_modules');
+      fs.mkdirSync(tmpNm);
+      for (const entry of fs.readdirSync(nm)) {
+        if (entry === '@apso') continue;
+        if (entry === '@nestjs') {
+          fs.mkdirSync(path.join(tmpNm, '@nestjs'));
+          for (const sub of fs.readdirSync(path.join(nm, '@nestjs'))) {
+            if (sub === 'swagger') continue;
+            fs.symlinkSync(path.join(nm, '@nestjs', sub), path.join(tmpNm, '@nestjs', sub));
+          }
+        } else {
+          fs.symlinkSync(path.join(nm, entry), path.join(tmpNm, entry));
+        }
+      }
+
+      // Copy package.json + dist so realpath resolution cannot walk up into workspace node_modules/@nestjs/swagger.
+      const dst = path.join(tmpNm, '@apso', 'mcp');
+      fs.mkdirSync(dst, { recursive: true });
+      fs.copyFileSync(path.join(pkgDir, 'package.json'), path.join(dst, 'package.json'));
+      fs.cpSync(path.join(pkgDir, 'dist'), path.join(dst, 'dist'), { recursive: true });
+
+      fs.writeFileSync(
+        path.join(tmp, 'tsconfig.json'),
+        JSON.stringify({
+          compilerOptions: {
+            target: 'ES2020',
+            module: 'commonjs',
+            moduleResolution: 'node',
+            strict: true,
+            skipLibCheck: false,
+            experimentalDecorators: true,
+            types: ['node'],
+          },
+          include: ['consumer.ts'],
+        }),
+      );
+      fs.writeFileSync(
+        path.join(tmp, 'consumer.ts'),
+        [
+          "import { McpTool, mountMcp, toolsFromDocument, OpenApiDocument } from '@apso/mcp';",
+          'class DemoController {',
+          "  @McpTool({ name: 'ping' })",
+          "  ping() { return 'ok'; }",
+          '}',
+          "const doc: OpenApiDocument = { openapi: '3.0.0', info: { title: 'Demo', version: '1.0' }, paths: {} };",
+          'export const check = [DemoController, mountMcp, toolsFromDocument(doc)];',
+        ].join('\n'),
+      );
+
+      execFileSync(tsc, ['--noEmit', '-p', path.join(tmp, 'tsconfig.json')], { stdio: 'pipe' });
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 15000);
 });
