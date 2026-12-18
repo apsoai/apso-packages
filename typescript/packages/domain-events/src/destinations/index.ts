@@ -10,6 +10,10 @@ import { EventBridgeDestination } from './eventbridge.destination';
 export { DeliveryDestination, DOMAIN_EVENT_DESTINATIONS };
 export { signWebhook, WebhookDestination } from './webhook.destination';
 export { KafkaDestination } from './kafka.destination';
+export type {
+  KafkaDestinationOptions,
+  KafkaEventEnvelope,
+} from './kafka.destination';
 export { SqsDestination } from './sqs.destination';
 export { EventBridgeDestination } from './eventbridge.destination';
 

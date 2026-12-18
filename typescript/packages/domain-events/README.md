@@ -73,6 +73,66 @@ not ship. They are appended after the env-selected adapters.
 - To use only the custom set, leave `EVENTS_DESTINATION` unset. Gate the option
   in code per environment when needed.
 
+### Kafka message format
+
+Each Kafka message value is a JSON object with exactly four fields:
+
+| field | type |
+|---|---|
+| `id` | string, the event id (dedupe on it) |
+| `type` | string, for example `product.created` |
+| `payload` | object, the event payload |
+| `created_at` | string, ISO 8601 |
+
+The relay's own fields `status`, `attempts` and `publishedAt` are never
+published.
+
+**Breaking change.** Earlier versions published the whole stored row. A
+consumer that read `status`, `attempts` or `publishedAt` must stop. During a
+rollout or a replay a topic can hold both the old full-row messages and the new
+envelope, so consumers should read only the four fields above. The Python and
+Go Kafka adapters still publish the full row, so a topic with producers in more
+than one language receives both shapes.
+
+By default a message has no key. To set one, register your own
+`KafkaDestination` with a `key` function:
+
+```ts
+import { DomainEventsModule, KafkaDestination } from '@apso/domain-events';
+import { Product } from './product/product.entity';
+
+const kafka = new KafkaDestination({
+  key: (event) => {
+    const organizationId = event.payload.organizationId;
+    if (typeof organizationId !== 'string' || organizationId.length === 0) {
+      throw new Error(`event ${event.id} has no organizationId`);
+    }
+    return organizationId;
+  },
+});
+
+@Module({
+  imports: [
+    DomainEventsModule.forRoot({
+      entities: [Product],
+      destinations: [kafka],
+    }),
+  ],
+})
+export class AppModule {}
+```
+
+- The key function must return a non-empty string. Any other result, or a
+  throw, fails the send before anything is published, and the relay retries
+  the event.
+- Remove `kafka` from `EVENTS_DESTINATION` when you register a keyed instance,
+  and keep any other names there. Otherwise the env-built unkeyed adapter
+  publishes a second copy of every event. The keyed instance still reads
+  `EVENTS_KAFKA_BROKERS` and `EVENTS_KAFKA_TOPIC`, so keep those set.
+- A key gives partition affinity for one topic with a fixed partition count.
+  It does not guarantee order: a retried event can still arrive after a newer
+  event with the same key.
+
 ## Duplicates — consumer-side dedupe is MANDATORY with multiple destinations
 
 Delivery is at-least-once and tracked at the **event grain** (a single
