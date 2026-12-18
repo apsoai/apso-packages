@@ -150,7 +150,7 @@ export function checkExpressionColumns(expression: string, keywords: Set<string>
       const w = word(k)!;
       if (w === "as") skipType(k + 1);
       else if (w === "collate") skipName(k + 1);
-      else if (w === "at" && word(k + 1) === "time" && word(k + 2) === "zone") skip.add(k + 1).add(k + 2);
+      else if (w === "at" && word(k + 1) === "time" && word(k + 2) === "zone") skip.add(k).add(k + 1).add(k + 2);
       else if (w === "extract" && isOp(k + 1, "(") && word(k + 2) !== undefined) skip.add(k + 2);
     }
   }

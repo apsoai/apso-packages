@@ -715,6 +715,7 @@ describe("CHECK_UNKNOWN_COLUMN", () => {
       "revoked_at AT TIME ZONE 'UTC' > now() OR EXTRACT(YEAR FROM revoked_at) > 2000",
       "pg_catalog.lower (code) COLLATE \"C\" <> 'x' AND char_length(code) BETWEEN 1 AND 120",
       "grant_type IN ('facility', 'org') AND NOT active IS UNKNOWN AND 1.5e-3 > 0",
+      "revoked_at AT TIME ZONE code > now() AND revoked_at AT TIME ZONE ('UTC') > now()",
     ];
     const schema: Schema = {
       entities: [

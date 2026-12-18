@@ -33,6 +33,7 @@ Feature: Report a check expression that names a column the entity does not have
       | revoked_at AT TIME ZONE 'UTC' > now() OR EXTRACT(YEAR FROM revoked_at) > 2000                |
       | pg_catalog.lower (code) COLLATE "C" <> 'x' AND char_length(code) BETWEEN 1 AND 120           |
       | grant_type IN ('facility', 'org') AND NOT active IS UNKNOWN AND 1.5e-3 > 0                   |
+      | revoked_at AT TIME ZONE code > now() AND revoked_at AT TIME ZONE ('UTC') > now()              |
     When lintSchema runs on the schema
     Then no issue has rule "CHECK_UNKNOWN_COLUMN"
 
