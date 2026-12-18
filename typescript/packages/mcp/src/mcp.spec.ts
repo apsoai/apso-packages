@@ -588,3 +588,107 @@ describe('@apso/mcp with an internal and an external address', () => {
     }
   }, 15000);
 });
+
+// Issue 97: the 401 that starts sign-in names the scopes a client should request.
+describe('@apso/mcp scopes in the 401 challenge', () => {
+  const signIn = (authorizationServers: string[], scopesSupported?: string[]): McpAuth => ({
+    authorizationServers,
+    ...(scopesSupported ? { scopesSupported } : {}),
+    verify: async (req) => {
+      if (req.headers.authorization !== 'Bearer good' && req.headers['x-api-key'] !== 'sk_good') throw new UnauthorizedException();
+    },
+  });
+  const boot = async (providers: any[]) => {
+    @Module({ controllers: [NotesController], providers })
+    class ScopeModule {}
+    const app = await NestFactory.create(ScopeModule, { logger: false });
+    mountMcp(app, SwaggerModule.createDocument(app, new DocumentBuilder().setTitle('notes').build()));
+    await app.listen(0);
+    return { app, base: `http://127.0.0.1:${(app.getHttpServer().address() as AddressInfo).port}` };
+  };
+  const post = (url: string, headers: Record<string, string> = {}) =>
+    fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...headers },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    });
+  const withApp = async (providers: any[], run: (base: string) => Promise<void>) => {
+    const { app, base } = await boot(providers);
+    try {
+      await run(base);
+    } finally {
+      await app.close();
+    }
+  };
+  const meta = (base: string, path: string) => `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource${path}"`;
+  const LOGIN = ['https://login.example.com/'];
+
+  test('[97.1] the 401 challenge names the supported scopes', () =>
+    withApp([{ provide: MCP_AUTH, useValue: signIn(LOGIN, ['notes:read', 'notes:write']) }], async (base) => {
+      const res = await post(`${base}/mcp`);
+      expect(res.status).toBe(401);
+      expect(res.headers.get('www-authenticate')).toBe(`${meta(base, '/mcp')}, scope="notes:read notes:write"`);
+    }));
+
+  test('[97.2] the challenge keeps the scope when the token is invalid', () =>
+    withApp([{ provide: MCP_AUTH, useValue: signIn(LOGIN, ['notes:read', 'notes:write']) }], async (base) => {
+      const res = await post(`${base}/mcp`, { authorization: 'Bearer expired' });
+      expect(res.status).toBe(401);
+      expect(res.headers.get('www-authenticate')).toBe(
+        `${meta(base, '/mcp')}, scope="notes:read notes:write", error="invalid_token"`,
+      );
+    }));
+
+  test('[97.3] no scope in the challenge when no supported scopes are configured', () =>
+    withApp([{ provide: MCP_AUTH, useValue: signIn(LOGIN) }], async (base) => {
+      const anonymous = await post(`${base}/mcp`);
+      expect(anonymous.status).toBe(401);
+      expect(anonymous.headers.get('www-authenticate')).toBe(meta(base, '/mcp'));
+      const expired = await post(`${base}/mcp`, { authorization: 'Bearer expired' });
+      expect(expired.status).toBe(401);
+      expect(expired.headers.get('www-authenticate')).toBe(`${meta(base, '/mcp')}, error="invalid_token"`);
+    }));
+
+  test('[97.4] no scope in the challenge when scopesSupported is empty', () =>
+    withApp([{ provide: MCP_AUTH, useValue: signIn(LOGIN, []) }], async (base) => {
+      const res = await post(`${base}/mcp`, { authorization: 'Bearer expired' });
+      expect(res.status).toBe(401);
+      expect(res.headers.get('www-authenticate')).toBe(`${meta(base, '/mcp')}, error="invalid_token"`);
+    }));
+
+  test('[97.5] an address without sign-in answers a plain 401 with no challenge', () =>
+    withApp([{ provide: MCP_INTERNAL_AUTH, useValue: signIn([], ['notes:read']) }], async (base) => {
+      const res = await post(`${base}/mcp/internal`);
+      expect(res.status).toBe(401);
+      expect(res.headers.get('www-authenticate')).toBeNull();
+      expect(await res.json()).toEqual({ error: 'unauthorized' });
+    }));
+
+  test('[97.6] each address with sign-in names its own scopes', () =>
+    withApp(
+      [
+        { provide: MCP_AUTH, useValue: signIn(LOGIN, ['notes:read']) },
+        { provide: MCP_INTERNAL_AUTH, useValue: signIn(['https://app.example.com'], ['admin']) },
+      ],
+      async (base) => {
+        const internal = await post(`${base}/mcp/internal`);
+        expect(internal.headers.get('www-authenticate')).toBe(`${meta(base, '/mcp/internal')}, scope="admin"`);
+        const external = await post(`${base}/mcp`);
+        expect(external.headers.get('www-authenticate')).toBe(`${meta(base, '/mcp')}, scope="notes:read"`);
+      },
+    ));
+
+  test('[97.7] scope entries that are not valid scope tokens are left out', () =>
+    withApp([{ provide: MCP_AUTH, useValue: signIn(LOGIN, ['notes:read', '', 'bad scope', 'x"y']) }], async (base) => {
+      const res = await post(`${base}/mcp`);
+      expect(res.status).toBe(401);
+      expect(res.headers.get('www-authenticate')).toBe(`${meta(base, '/mcp')}, scope="notes:read"`);
+    }));
+
+  test('[97.8] a request without a valid token is refused even when scopes are configured', () =>
+    withApp([{ provide: MCP_AUTH, useValue: signIn(LOGIN, ['notes:read', 'notes:write']) }], async (base) => {
+      const res = await post(`${base}/mcp`, { authorization: 'Bearer expired' });
+      expect(res.status).toBe(401);
+      expect(await res.json()).toEqual({ error: 'unauthorized' });
+    }));
+});

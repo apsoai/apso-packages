@@ -120,6 +120,12 @@ export interface McpAuth {
    * the request's host, which is only right when no proxy rewrites it.
    */
   resource?: string;
+  /**
+   * Served as `scopes_supported` in the sign-in metadata and as `scope` in the
+   * 401 challenge, so a client requests these scopes at sign-in: list only the
+   * scopes a client should ask for. Entries that are not valid scope tokens
+   * (RFC 6750 section 3) are left out of the challenge.
+   */
   scopesSupported?: string[];
   /**
    * Request headers this address does not take a credential from, for example
@@ -470,7 +476,11 @@ export function mountMcp(app: INestApplication, document: OpenApiDocument, optio
     return body && typeof body === 'object' && Object.keys(body).length > 0 ? body : undefined;
   };
 
-  const serve = (path: string, auth?: McpAuth) => app.use(path, async (req: IncomingMessage, res: ServerResponse) => {
+  // The challenge's scope list, built once per address. Only RFC 6750 scope
+  // tokens go in: anything else would break the header or make Node throw.
+  const scopeList = (auth?: McpAuth) =>
+    (auth?.scopesSupported ?? []).filter((scope) => /^[\x21\x23-\x5B\x5D-\x7E]+$/.test(scope)).join(' ');
+  const serve = (path: string, auth?: McpAuth, scopes = scopeList(auth)) => app.use(path, async (req: IncomingMessage, res: ServerResponse) => {
     const ignored = (auth?.ignoredHeaders ?? []).map((header) => header.toLowerCase());
     const origin = req.headers.origin;
     if (origin) {
@@ -505,7 +515,7 @@ export function mountMcp(app: INestApplication, document: OpenApiDocument, optio
       } catch {
         // The 401 is what starts sign-in: it points the client at the metadata.
         // An address with no sign-in to point at answers a plain 401.
-        const challenge = `Bearer resource_metadata="${metadataUrl(resourceUrl(req, auth, path))}"`;
+        const challenge = `Bearer resource_metadata="${metadataUrl(resourceUrl(req, auth, path))}"${scopes ? `, scope="${scopes}"` : ''}`;
         res.writeHead(401, {
           ...(auth.authorizationServers.length > 0
             ? { 'www-authenticate': req.headers.authorization ? `${challenge}, error="invalid_token"` : challenge }
