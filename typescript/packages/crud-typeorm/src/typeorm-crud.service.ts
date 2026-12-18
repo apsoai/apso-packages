@@ -6,7 +6,7 @@
  */
 
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
-import { Brackets, EntityManager, Repository, SelectQueryBuilder, EntityTarget, ObjectLiteral, WhereExpressionBuilder } from 'typeorm';
+import { Brackets, EntityManager, IsNull, Not, Repository, SelectQueryBuilder, EntityTarget, ObjectLiteral, WhereExpressionBuilder } from 'typeorm';
 import {
   CrudService,
   ParsedRequest,
@@ -514,7 +514,10 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
    * included, through the same select, joins and where clause as getOne, so
    * the caller's auth filter limits which rows can be recovered. Restores it
    * by primary key and answers with the row read back. A row that is not
-   * deleted answers 200 and is left as it is (nestjsx 4.6 behavior).
+   * deleted answers 200 and is left as it is (nestjsx 4.6 behavior): the
+   * restore matches only a row whose delete-date column has a value, so a
+   * live row is not written and keeps its @UpdateDateColumn and
+   * @VersionColumn values (#118).
    */
   async recoverOne(req: ParsedRequest): Promise<RecoverOneResponse<T>> {
     const isPostgrest = req.parsed.dialect === 'postgrest';
@@ -523,7 +526,7 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
       if (!found) {
         throw new NotFoundException(`${this.entityName()} not found`);
       }
-      await manager.restore(this.repository.target, this.primaryKeyValues(found));
+      await manager.restore(this.repository.target, this.restoreCriteria(found));
       const recovered = await this.findWithDeleted(manager, req, isPostgrest);
       if (!recovered) {
         throw new NotFoundException(`${this.entityName()} not found`);
@@ -531,6 +534,24 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
       return recovered;
     });
     return isPostgrest ? this.applyFieldAliases([entity], req)[0] : entity;
+  }
+
+  /**
+   * Criteria for restore(): the row's primary key and, when the entity has a
+   * @DeleteDateColumn, a non-null delete date, so a live row is not updated.
+   * The decision is made in SQL because the caller's fields can leave the
+   * delete-date column out of `found` (#118).
+   */
+  protected restoreCriteria(found: T): Record<string, any> {
+    const criteria = this.primaryKeyValues(found);
+    let deleteDateColumn: { propertyName: string } | undefined;
+    try {
+      deleteDateColumn = this.repository.metadata.deleteDateColumn;
+    } catch {
+      deleteDateColumn = undefined;
+    }
+    if (deleteDateColumn) criteria[deleteDateColumn.propertyName] = Not(IsNull());
+    return criteria;
   }
 
   /** The row getOne would read, soft-deleted or not. */

@@ -23,7 +23,7 @@ All four packages must be published together. They share the same version.
 
 - 8 CRUD operations: getMany, getOne, createOne, createMany, updateOne, replaceOne, deleteOne, recoverOne
 - @Crud decorator with route generation and Swagger docs
-- Soft delete recovery (#105): `PATCH /:id/recover` exists only when `query.softDelete` is `true`. `recoverOne` finds the row with deleted rows included, inside the caller's auth filter, restores it and answers 200 with the row, or 404 when no row matches. `deleteOne` still hard-deletes when `query.softDelete` is true, so a row reaches the recover route only when the service soft-deletes it.
+- Soft delete recovery (#105): `PATCH /:id/recover` exists only when `query.softDelete` is `true`. `recoverOne` finds the row with deleted rows included, inside the caller's auth filter, restores it and answers 200 with the row, or 404 when no row matches. A row that is not deleted is left as it is: its `@UpdateDateColumn` and `@VersionColumn` values do not change (#118). `deleteOne` still hard-deletes when `query.softDelete` is true, so a row reaches the recover route only when the service soft-deletes it.
 - Before/after hooks on all operations
 - 16 filter operators: $eq, $ne, $gt, $gte, $lt, $lte, $starts, $ends, $cont, $excl, $in, $notin, $isnull, $notnull, $between, plus case-insensitive variants ($eqL, $contL, etc.)
 - Field selection with dedup fix (nestjsx/crud issue #777)

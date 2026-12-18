@@ -28,6 +28,11 @@ const storedMemo = (ds: DataSource, id: number) =>
 
 const softDelete = (ds: DataSource, id: number) => ds.getRepository(Memo).softDelete({ id });
 
+// #118: the seeded updatedAt of every memo. A write to a live row changes it.
+const SEEDED_AT = '2020-01-01T00:00:00.000Z';
+
+const recover = (path: string) => request(candApp.getHttpServer()).patch(path);
+
 beforeAll(async () => {
   refDs = await createSeededDataSource('ref_recover');
   candDs = await createSeededDataSource('cand_recover');
@@ -63,7 +68,10 @@ beforeEach(async () => {
       .map(part => `"${part}"`)
       .join('.');
     await ds.query(`DELETE FROM ${table}`);
-    await ds.query(`INSERT INTO ${table} ("id", "authorId", "text") VALUES (1, 1, 'mine'), (2, 2, 'theirs')`);
+    await ds.query(
+      `INSERT INTO ${table} ("id", "authorId", "text", "version", "updatedAt") VALUES ` +
+        `(1, 1, 'mine', 1, '${SEEDED_AT}'), (2, 2, 'theirs', 1, '${SEEDED_AT}')`,
+    );
   }
 });
 
@@ -74,7 +82,7 @@ describe('PATCH /:id/recover', () => {
     const res = await request(candApp.getHttpServer()).patch('/memos/1/recover');
 
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ id: 1, authorId: 1, text: 'mine', deletedAt: null });
+    expect(res.body).toMatchObject({ id: 1, authorId: 1, text: 'mine', deletedAt: null });
     expect((await storedMemo(candDs, 1))?.deletedAt).toBeNull();
     expect((await request(candApp.getHttpServer()).get('/memos/1')).status).toBe(200);
   });
@@ -135,5 +143,79 @@ describe('PATCH /:id/recover', () => {
     expect(candMany.status).toBe(200);
     expect(candMany.body).toEqual(refMany.body);
     expect(candMany.body.map((m: Memo) => m.id)).not.toContain(1);
+  });
+});
+
+describe('PATCH /:id/recover on a row that is not deleted (#118)', () => {
+  it('[118.1] recovers a row that is not deleted and keeps all its stored values', async () => {
+    const res = await recover('/memos/1/recover');
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({
+      id: 1,
+      authorId: 1,
+      text: 'mine',
+      deletedAt: null,
+      version: 1,
+      updatedAt: SEEDED_AT,
+    });
+    const stored = await storedMemo(candDs, 1);
+    expect(stored?.deletedAt).toBeNull();
+    expect(stored?.version).toBe(1);
+    expect(stored?.updatedAt.toISOString()).toBe(SEEDED_AT);
+  });
+
+  it('[118.2] recovers the same row two times and keeps the values from the first recover', async () => {
+    await softDelete(candDs, 1);
+
+    const first = await recover('/memos/1/recover');
+    const recorded = await storedMemo(candDs, 1);
+    const second = await recover('/memos/1/recover');
+
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    const stored = await storedMemo(candDs, 1);
+    expect(stored?.version).toBe(recorded?.version);
+    expect(stored?.updatedAt.toISOString()).toBe(recorded?.updatedAt.toISOString());
+    expect(second.body.version).toBe(recorded?.version);
+    expect(second.body.updatedAt).toBe(recorded?.updatedAt.toISOString());
+  });
+
+  it('[118.3] recovers a soft-deleted row and clears its deletedAt', async () => {
+    await softDelete(candDs, 1);
+
+    const res = await recover('/memos/1/recover');
+
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ id: 1, authorId: 1, text: 'mine', deletedAt: null });
+    expect((await storedMemo(candDs, 1))?.deletedAt).toBeNull();
+    expect((await request(candApp.getHttpServer()).get('/memos/1')).status).toBe(200);
+  });
+
+  it('[118.4] answers 404 when recovering a row that does not exist', async () => {
+    const res = await recover('/memos/999/recover');
+
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ statusCode: 404, message: 'Memo not found', error: 'Not Found' });
+  });
+
+  it('[118.5] recovers a soft-deleted row when fields leaves out deletedAt', async () => {
+    await softDelete(candDs, 1);
+
+    const res = await recover('/memos/1/recover?fields=text');
+
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ id: 1, text: 'mine' });
+    expect((await storedMemo(candDs, 1))?.deletedAt).toBeNull();
+  });
+
+  it('[118.6] keeps the stored values of a live row when fields leaves out deletedAt', async () => {
+    const res = await recover('/memos/1/recover?fields=text');
+
+    expect(res.status).toBe(200);
+    const stored = await storedMemo(candDs, 1);
+    expect(stored?.deletedAt).toBeNull();
+    expect(stored?.version).toBe(1);
+    expect(stored?.updatedAt.toISOString()).toBe(SEEDED_AT);
   });
 });

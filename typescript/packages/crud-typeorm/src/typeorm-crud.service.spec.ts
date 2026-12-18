@@ -975,4 +975,37 @@ describe('TypeOrmCrudService', () => {
       expect(take.returning).not.toHaveBeenCalled();
     });
   });
+
+  describe('recoverOne', () => {
+    const req = {
+      parsed: { paramsFilter: [{ field: 'id', operator: '$eq', value: 1 }], search: {} },
+      options: {}
+    } as unknown as ParsedRequest;
+
+    it('[118.7] keeps the restore call for an entity with no @DeleteDateColumn', async () => {
+      const row = { id: 1, name: 'kept', status: 'Active', createdAt: new Date('2026-11-13T00:00:00.000Z') };
+      (mockQueryBuilder as any).withDeleted = jest.fn().mockReturnThis();
+      (mockQueryBuilder.getOne as jest.Mock).mockResolvedValue(row);
+      const manager = {
+        createQueryBuilder: jest.fn(() => mockQueryBuilder),
+        restore: jest.fn().mockResolvedValue({ affected: 1 })
+      };
+      (mockRepository as any).manager = { transaction: (work: (m: unknown) => Promise<unknown>) => work(manager) };
+      (mockRepository as any).metadata = {
+        name: 'TestEntity',
+        deleteDateColumn: undefined,
+        primaryColumns: [{ propertyName: 'id', getEntityValue: (e: any) => e.id }]
+      };
+      try {
+        await expect(service.recoverOne(req)).resolves.toEqual(row);
+        expect(manager.restore).toHaveBeenCalledTimes(1);
+        expect(manager.restore.mock.calls[0][0]).toBe(TestEntity);
+        const criteria = manager.restore.mock.calls[0][1];
+        expect(criteria).toEqual({ id: 1 });
+        expect(Object.keys(criteria)).toEqual(['id']);
+      } finally {
+        delete (mockRepository as any).metadata;
+      }
+    });
+  });
 });
