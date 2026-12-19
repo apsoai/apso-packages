@@ -1,3 +1,5 @@
+# Run `node --test features/112.test.cjs` from a clean checkout.
+# The tests remove package dist directories and install dependencies with npm ci.
 @issue-112
 Feature: Workspace tests run without a prior build
   As a maintainer of apso-packages
