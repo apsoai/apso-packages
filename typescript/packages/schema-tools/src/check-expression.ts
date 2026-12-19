@@ -153,7 +153,17 @@ export function checkExpressionColumns(expression: string, keywords: Set<string>
 
   // True when the unquoted word escape at k starts the ESCAPE clause of a LIKE, ILIKE or
   // SIMILAR TO pattern: a complete pattern operand comes before it at the same depth, and an operand follows.
+  // The result reads only tokens and k, so a cache for each call cannot change it. The main loop
+  // asks left to right, so each recursive call for an earlier escape word finds a cached value.
+  const likeEscapeCache = new Map<number, boolean>();
   const isLikeEscape = (k: number): boolean => {
+    const cached = likeEscapeCache.get(k);
+    if (cached !== undefined) return cached;
+    const result = computeIsLikeEscape(k);
+    likeEscapeCache.set(k, result);
+    return result;
+  };
+  const computeIsLikeEscape = (k: number): boolean => {
     // An escape operand must follow: not the end, not an operator other than (, not a word such as IS or AND.
     const next = tokens[k + 1];
     if (!next || (next.kind === "op" && next.text !== "(")) return false;
