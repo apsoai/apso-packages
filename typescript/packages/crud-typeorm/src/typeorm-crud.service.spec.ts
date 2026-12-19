@@ -1270,4 +1270,181 @@ describe('TypeOrmCrudService', () => {
       }
     });
   });
+describe('embedded column paths (#120)', () => {
+    const embeddedColumns = (hidePrivateNote = false) =>
+      [
+        ['id', 'id'],
+        ['name', 'name'],
+        ['ownerId', 'profile.ownerId'],
+        ['teamId', 'profile.teamId'],
+        ['displayName', 'profile.displayName'],
+        ['privateNote', 'profile.privateNote'],
+      ].map(([propertyName, propertyPath]) => ({
+        propertyName,
+        propertyPath,
+        databaseName: propertyPath.replace('.', '_'),
+        isSelect: !(hidePrivateNote && propertyPath === 'profile.privateNote'),
+      }));
+    let builder: any;
+    let manager: { createQueryBuilder: jest.Mock; save: jest.Mock };
+    let repo: any;
+    const make = (hidePrivateNote = false): TypeOrmCrudService<TestEntity> => {
+      builder = {
+        ...(mockQueryBuilder as any),
+        cache: jest.fn().mockReturnThis(),
+        getMany: jest.fn().mockResolvedValue([]),
+        getManyAndCount: jest.fn().mockResolvedValue([[], 0]),
+        getOne: jest.fn().mockResolvedValue({ id: 5 }),
+      };
+      manager = { createQueryBuilder: jest.fn(() => builder), save: jest.fn(async (_t: unknown, e: unknown) => e) };
+      repo = {
+        ...mockRepository,
+        createQueryBuilder: jest.fn(() => builder),
+        create: jest.fn((e: unknown) => e),
+        save: jest.fn(async (e: unknown) => e),
+        manager: { transaction: (work: (m: unknown) => Promise<unknown>) => work(manager) },
+        metadata: {
+          name: 'Post',
+          columns: embeddedColumns(hidePrivateNote),
+          primaryColumns: [{ propertyName: 'id', isGenerated: true }],
+          relations: [],
+          findColumnWithPropertyName: () => undefined,
+        },
+      };
+      return new TypeOrmCrudService(repo as Repository<TestEntity>, {});
+    };
+    const req = (parsed: Partial<ParsedRequest['parsed']> = {}, options: ParsedRequest['options'] = {}): ParsedRequest => ({
+      query: {},
+      options,
+      parsed: {
+        fields: [],
+        paramsFilter: [],
+        search: {},
+        filter: [],
+        or: [],
+        join: [],
+        sort: [],
+        limit: 20,
+        offset: 0,
+        page: 1,
+        cache: undefined as unknown as number,
+        ...parsed,
+      },
+    });
+    const route = (values: Record<string, unknown>, options: ParsedRequest['options'] = {}) =>
+      req({ paramsFilter: Object.entries(values).map(([field, value]) => ({ field, operator: '$eq' as const, value })) }, options);
+    const savedByUpdate = () => manager.save.mock.calls[manager.save.mock.calls.length - 1][1];
+    const savedByRepo = () => repo.save.mock.calls[repo.save.mock.calls.length - 1][0];
+
+    it('[120.1] selects a persisted embedded column path', async () => {
+      const svc = make();
+      await svc.getMany(req({ fields: ['name'] }, { query: { persist: ['profile.displayName'] } }));
+      expect(builder.select).toHaveBeenCalledWith(['entity.id', 'entity.profile.displayName', 'entity.name']);
+    });
+
+    it('[120.2] drops a persisted dotted path that names no column', async () => {
+      const svc = make();
+      await expect(svc.getMany(req({ fields: ['name'] }, { query: { persist: ['profile.unknown'] } }))).resolves.toEqual([]);
+      expect(builder.select).toHaveBeenCalledWith(['entity.id', 'entity.name']);
+    });
+
+    it('[120.3] keeps a hidden embedded column hidden when persist names it', async () => {
+      const svc = make(true);
+      await svc.getMany(req({ fields: ['name'] }, { query: { persist: ['profile.privateNote'] } }));
+      expect(builder.select).toHaveBeenCalledWith(['entity.id', 'entity.name']);
+    });
+
+    it('[120.4] pins an embedded route column on update over the body value', async () => {
+      const svc = make();
+      builder.getOne.mockResolvedValue({ id: 5, name: 'Old', profile: { ownerId: 1, displayName: 'Old' } });
+      const body: any = { profile: { ownerId: 2, displayName: 'x' } };
+      await svc.updateOne(route({ 'profile.ownerId': 1, id: 5 }), body);
+      const saved = savedByUpdate();
+      expect(saved.profile).toEqual({ ownerId: 1, displayName: 'x' });
+      expect(Object.prototype.hasOwnProperty.call(saved, 'profile.ownerId')).toBe(false);
+      expect(body.profile).toEqual({ ownerId: 2, displayName: 'x' });
+    });
+
+    it('[120.5] fills an embedded route column on create when the body has no embedded object', async () => {
+      const svc = make();
+      await svc.createOne(route({ 'profile.ownerId': 1 }), { name: 'P' } as any);
+      const saved = savedByRepo();
+      expect(saved.profile).toEqual({ ownerId: 1 });
+      expect(Object.prototype.hasOwnProperty.call(saved, 'profile.ownerId')).toBe(false);
+      // createMany pins each row the same way.
+      await svc.createMany(route({ 'profile.ownerId': 1 }), { bulk: [{ name: 'A' }, { name: 'B', 'profile.ownerId': 2 }] } as any);
+      expect(savedByRepo()).toEqual([{ name: 'A', profile: { ownerId: 1 } }, { name: 'B', profile: { ownerId: 1 } }]);
+    });
+
+    it('[120.6] fills only a missing embedded route column on replace with allowParamsOverride', async () => {
+      const svc = make();
+      const options = { routes: { replaceOneBase: { allowParamsOverride: true } } } as any;
+      builder.getOne.mockResolvedValue({ id: 5, name: 'Old', profile: { ownerId: 1 } });
+      await svc.replaceOne(route({ 'profile.ownerId': 1, id: 5 }, options), { profile: { displayName: 'x' } } as any);
+      expect(savedByRepo().profile).toEqual({ ownerId: 1, displayName: 'x' });
+      await svc.replaceOne(route({ 'profile.ownerId': 1, id: 5 }, options), { profile: { ownerId: 0 } } as any);
+      expect(savedByRepo().profile).toEqual({ ownerId: 0 });
+      await svc.replaceOne(route({ 'profile.ownerId': 1, id: 5 }, options), { profile: { ownerId: null } } as any);
+      expect(savedByRepo().profile).toEqual({ ownerId: null });
+    });
+
+    it('[120.7] keeps a null embedded object in a mutation response when its columns are selected', async () => {
+      const svc = make();
+      builder.getOne.mockResolvedValue({ id: 5, name: 'C', profile: null });
+      const options = { routes: { updateOneBase: { returnShallow: false } } } as any;
+      expect(await svc.updateOne(route({ id: 5 }, options), { name: 'C' } as any)).toEqual({ id: 5, name: 'C', profile: null });
+    });
+
+    it('[120.8] removes a null embedded object from a mutation response when no column of it is selected', async () => {
+      const svc = make();
+      builder.getOne.mockResolvedValue({ id: 5, name: 'C', profile: null });
+      const options = {
+        routes: { updateOneBase: { returnShallow: false } },
+        query: { exclude: ['profile.ownerId', 'profile.teamId', 'profile.displayName', 'profile.privateNote'] },
+      } as any;
+      const response: any = await svc.updateOne(route({ id: 5 }, options), { name: 'C' } as any);
+      expect(response).toEqual({ id: 5, name: 'C' });
+      expect(Object.prototype.hasOwnProperty.call(response, 'profile')).toBe(false);
+    });
+
+    it('[120.9] keeps stored embedded values on update when the body has no embedded object', async () => {
+      const svc = make();
+      const stored = { id: 5, name: 'Old', profile: { ownerId: 1, displayName: 'Alice' } };
+      builder.getOne.mockResolvedValue(stored);
+      await svc.updateOne(route({ 'profile.ownerId': 1, id: 5 }), { name: 'New' } as any);
+      expect(savedByUpdate()).toEqual({ id: 5, name: 'New', profile: { ownerId: 1, displayName: 'Alice' } });
+      // The stored entity's embedded object is copied, not changed in place.
+      expect(stored.profile).toEqual({ ownerId: 1, displayName: 'Alice' });
+    });
+
+    it('[120.10] pins two route columns of one embedded object', async () => {
+      const svc = make();
+      await svc.createOne(route({ 'profile.teamId': 3, 'profile.ownerId': 1 }), { profile: { displayName: 'x' } } as any);
+      expect(savedByRepo().profile).toEqual({ teamId: 3, ownerId: 1, displayName: 'x' });
+    });
+
+    it('[120.11] ignores a flat dotted key or a non-object embedded value in the body', async () => {
+      const svc = make();
+      await svc.createOne(route({ 'profile.ownerId': 1 }), { 'profile.ownerId': 2, profile: null } as any);
+      const saved = savedByRepo();
+      expect(saved.profile).toEqual({ ownerId: 1 });
+      expect(Object.prototype.hasOwnProperty.call(saved, 'profile.ownerId')).toBe(false);
+      for (const profile of ['text', 7, ['a'], new Date(0)]) {
+        await svc.createOne(route({ 'profile.ownerId': 1 }), { profile } as any);
+        expect(savedByRepo().profile).toEqual({ ownerId: 1 });
+      }
+    });
+
+    it('[120.11] refuses a route path segment that could reach an object prototype', () => {
+      const svc: any = make();
+      for (const path of ['__proto__.ownerId', 'profile.constructor', 'prototype.x', 'profile..ownerId']) {
+        expect(() => svc.setPath({}, path, 1)).toThrow();
+      }
+      expect(({} as any).ownerId).toBeUndefined();
+      // A path of any depth is written on copies of each object on the path.
+      const body = { a: { b: { keep: true } } };
+      expect(svc.setPath(body, 'a.b.c', 1)).toEqual({ a: { b: { keep: true, c: 1 } } });
+      expect(body).toEqual({ a: { b: { keep: true } } });
+    });
+  });
 });

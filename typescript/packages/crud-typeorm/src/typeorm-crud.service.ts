@@ -31,6 +31,17 @@ import {
 /** A name the request may put into SQL text: a plain identifier. */
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
+/** Path segments setPath() never writes: they reach an object prototype, or name no key. */
+const UNSAFE_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype', '']);
+
+/** A value a dotted path can step into: a plain object, not null, an array or a Date. */
+const isRecord = (value: unknown): value is Record<string, any> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value) && !(value instanceof Date);
+
+/** The own property `key` of `value`, or undefined. */
+const ownValue = (value: unknown, key: string): any =>
+  isRecord(value) && Object.prototype.hasOwnProperty.call(value, key) ? value[key] : undefined;
+
 @Injectable()
 export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<T> {
   protected repository: Repository<T>;
@@ -386,7 +397,9 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
       // Route values win over the body unless allowParamsOverride is on;
       // auth.persist wins over both (#106).
       const { allowParamsOverride, returnShallow } = this.routeOptions(req, 'updateOneBase');
-      const merged = allowParamsOverride ? dto : this.pinRouteValues(req, dto);
+      // An embedded object that pinning creates starts from the stored one,
+      // so a PATCH without it keeps the stored sibling columns (#120).
+      const merged = allowParamsOverride ? dto : this.pinRouteValues(req, dto, entity);
       const body = this.stripPrimaryKeys(this.withAuthPersist(req, merged));
       const saved = await manager.save(this.repository.target, { ...entity, ...body } as any);
       return returnShallow ? saved : this.shapeResponse(req, saved);
@@ -408,7 +421,7 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
     // the body's.
     const { allowParamsOverride, returnShallow } = this.routeOptions(req, 'replaceOneBase');
     const merged = allowParamsOverride
-      ? { ...this.routeValues(req), ...(dto as any) }
+      ? this.fillRouteValues(req, dto)
       : this.pinRouteValues(req, dto);
     const body = this.stripPrimaryKeys(this.withAuthPersist(req, merged));
     // Echo the saved entity; the #44 timestamp divergence is intended (see
@@ -442,13 +455,89 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
    * object that fills one of those columns ({"author": {"id": 2}}) is dropped
    * for the same reason.
    */
-  protected pinRouteValues<D>(req: ParsedRequest, dto: D): D {
+  protected pinRouteValues<D>(req: ParsedRequest, dto: D, stored?: unknown): D {
     const route = this.routeValues(req);
     const fields = Object.keys(route);
     if (fields.length === 0 || !dto || typeof dto !== 'object') return dto;
-    const out: any = { ...dto, ...route };
+    // A dotted field (profile.ownerId) is an embedded column: it is written
+    // into the embedded object, because TypeORM ignores a flat dotted key.
+    // A flat dotted key in the body is removed for the same reason (#120).
+    let out: any = { ...dto };
+    for (const field of fields) {
+      if (field.includes('.')) {
+        delete out[field];
+        out = this.setPath(out, field, route[field], stored);
+      } else {
+        out[field] = route[field];
+      }
+    }
     this.dropRelationsFor(out, fields);
     return out;
+  }
+
+  /**
+   * A replace body under allowParamsOverride: each route value fills its
+   * field only where the body leaves it undefined. A body value of 0, false,
+   * "" or null stays. A dotted field is read and written inside its embedded
+   * object (#120).
+   */
+  protected fillRouteValues<D>(req: ParsedRequest, dto: D): D {
+    const route = this.routeValues(req);
+    const fields = Object.keys(route);
+    if (fields.length === 0 || !dto || typeof dto !== 'object') return dto;
+    let out: any = { ...dto };
+    for (const field of fields) {
+      if (!field.includes('.')) {
+        if (out[field] === undefined) out[field] = route[field];
+        continue;
+      }
+      delete out[field];
+      if (this.getPath(out, field) === undefined) out = this.setPath(out, field, route[field]);
+    }
+    return out;
+  }
+
+  /** The value at a dotted path of own properties, or undefined when a step is missing or not an object. */
+  protected getPath(target: unknown, path: string): any {
+    let node: any = target;
+    for (const segment of path.split('.')) {
+      node = ownValue(node, segment);
+      if (node === undefined) return undefined;
+    }
+    return node;
+  }
+
+  /**
+   * A copy of `target` with `value` written at a dotted path of any depth.
+   * Each object on the path is copied, so the caller's object does not
+   * change. A step that is missing, null, a primitive, an array or a Date
+   * becomes a new object; when `base` (the stored row) has an object at a
+   * missing step, the new object starts as a copy of it. A path with a
+   * segment that could reach an object prototype, or an empty segment, is
+   * refused with an error.
+   */
+  protected setPath(target: Record<string, any>, path: string, value: unknown, base?: unknown): Record<string, any> {
+    const segments = path.split('.');
+    if (segments.some(segment => UNSAFE_SEGMENTS.has(segment))) {
+      throw new Error(`Refusing to write the field path '${path}'`);
+    }
+    const root: Record<string, any> = { ...target };
+    let node = root;
+    let seed: unknown = base;
+    for (const segment of segments.slice(0, -1)) {
+      const current = ownValue(node, segment);
+      const stored = ownValue(seed, segment);
+      const next = isRecord(current)
+        ? { ...current }
+        : current === undefined && isRecord(stored)
+          ? { ...stored }
+          : {};
+      node[segment] = next;
+      node = next;
+      seed = stored;
+    }
+    node[segments[segments.length - 1]] = value;
+    return root;
   }
 
   /** Delete each relation whose join column is one of `fields`: TypeORM saves a relation object in place of its column. */
@@ -489,6 +578,9 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
       if (keepWhole.includes(key) || paths.includes(key)) continue;
       const nested = paths.filter(path => path.startsWith(`${key}.`)).map(path => path.slice(key.length + 1));
       const value = row[key];
+      // A null embedded object stays when the selection names its columns:
+      // a read returns it as null too (#120).
+      if (nested.length > 0 && value === null) continue;
       if (nested.length === 0 || !value || typeof value !== 'object' || value instanceof Date) {
         delete row[key];
         continue;
@@ -825,7 +917,10 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
     // A persisted column TypeORM hides (select: false) stays hidden unless the
     // request names it in fields.
     const selectable = known ? new Set(this.selectableColumns()) : null;
-    const persist = (options?.persist ?? []).filter(f => isColumn(f) && (!selectable || selectable.has(f)));
+    // With metadata, a persisted name is kept only when it is a selectable
+    // column's property path, so an embedded path (profile.displayName) works
+    // (#120). Without metadata the plain-identifier check stays.
+    const persist = (options?.persist ?? []).filter(f => (selectable ? selectable.has(f) : isColumn(f)));
     const uniqueFields = [...new Set([...this.rootPrimaryKeys(), ...persist, ...columns])];
     return uniqueFields.map(field => `entity.${field}`);
   }
