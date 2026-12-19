@@ -133,7 +133,9 @@ export class PostgrestRequestParser {
         offset !== undefined && limit
           ? Math.floor(offset / limit) + 1
           : 1,
-      cache: 0,
+      // PostgREST has no cache parameter: leave it unset so the controller's
+      // query.cache applies to PostgREST reads too (#106).
+      cache: undefined as unknown as number,
     };
 
     // Pass through the pagination-relevant RAW keys. The engine reads

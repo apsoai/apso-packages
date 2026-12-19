@@ -14,6 +14,16 @@ describe('CrudRequestParser', () => {
     parser = new CrudRequestParser();
   });
 
+  describe('cache (#106)', () => {
+    it('[106.4] leaves cache undefined when the request does not send it', () => {
+      expect(parser.parse({}).parsed.cache).toBeUndefined();
+    });
+
+    it('[106.5] reads cache=0 as 0', () => {
+      expect(parser.parse({ cache: '0' }).parsed.cache).toBe(0);
+    });
+  });
+
   describe('Field Selection', () => {
     it('should parse comma-separated fields', () => {
       const query = { fields: 'name,status,id' };

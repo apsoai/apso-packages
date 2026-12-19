@@ -87,7 +87,9 @@ export class CrudRequestParser {
         limit: parsedQuery.limit || this.options.query?.limit || DEFAULT_PAGE_SIZE,
         offset: parsedQuery.offset || 0,
         page: parsedQuery.page || 1,
-        cache: parsedQuery.cache || 0
+        // Undefined when the request sent no cache param, as in nestjsx; only
+        // an explicit cache=0 turns a controller's query.cache off (#106).
+        cache: parsedQuery.cache as number
       }
     };
   }
