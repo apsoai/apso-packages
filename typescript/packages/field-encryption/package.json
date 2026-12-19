@@ -1,0 +1,30 @@
+{
+  "name": "@apso/field-encryption",
+  "version": "0.1.0",
+  "description": "Field-level encryption primitives: AES-256-GCM envelope, HMAC blind index and a KMS provider interface.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/apsoai/apso-packages.git",
+    "directory": "typescript/packages/field-encryption"
+  },
+  "author": "Apso",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "clean": "rm -rf dist *.tsbuildinfo",
+    "test": "jest",
+    "lint": "tsc -p tsconfig.json --noEmit"
+  },
+  "keywords": [
+    "apso",
+    "encryption",
+    "field-encryption",
+    "blind-index",
+    "kms"
+  ]
+}
