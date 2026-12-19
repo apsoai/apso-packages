@@ -1127,4 +1127,71 @@ test("[132.1] reports a column named escape that follows a LIKE pattern joined b
     expect(found).toHaveLength(1);
     expect(found[0]).toMatchObject({ entity: "Grant", field: "escape" });
   });
+  const kw = () => new Set(["like", "is"]);
+  const escapes = (n: number) => Array(n).fill("escape").join(" ");
+  const timed = <T>(fn: () => T): { value: T; ms: number } => {
+    const start = performance.now();
+    const value = fn();
+    return { value, ms: performance.now() - start };
+  };
+
+  test("[137.1] reads a check expression with 40 adjacent escape words in less than one second", () => {
+    const r26 = timed(() => checkExpressionColumns("code = " + escapes(26), kw()));
+    expect(r26.ms).toBeLessThan(1000);
+    expect(r26.value.map((r) => r.resolved)).toEqual(["code", ...Array(26).fill("escape")]);
+    const r40 = timed(() => checkExpressionColumns("code = " + escapes(40), kw()));
+    expect(r40.ms).toBeLessThan(1000);
+    expect(r40.value.map((r) => r.resolved)).toEqual(["code", ...Array(40).fill("escape")]);
+    const like = timed(() => checkExpressionColumns("code LIKE 'a' || " + escapes(40) + " ESCAPE esc", kw()));
+    expect(like.ms).toBeLessThan(1000);
+    expect(like.value.map((r) => r.resolved)).toEqual(["code", ...Array(40).fill("escape"), "esc"]);
+  });
+
+  test("[137.6] reads a check expression with 2000 adjacent escape words in less than one second", () => {
+    const r = timed(() => checkExpressionColumns("code = " + escapes(2000), kw()));
+    expect(r.ms).toBeLessThan(1000);
+    expect(r.value).toHaveLength(2001);
+  });
+
+  test("[137.7] reports a check expression with 40 adjacent escape words through lintSchema in less than one second", () => {
+    const schema = grant([{ name: "grant_many", expression: "code = " + escapes(40) }]);
+    const r = timed(() => withRule(schema));
+    expect(r.ms).toBeLessThan(1000);
+    expect(r.value).toHaveLength(1);
+    expect(r.value[0]).toMatchObject({ entity: "Grant", field: "escape" });
+  });
+
+  test("[137.2] skips the ESCAPE word of a LIKE pattern that follows an earlier ESCAPE clause", () => {
+    const schema = grant(
+      numbered([
+        "code LIKE 'a!%' ESCAPE '!' AND esc LIKE 'b#%' ESCAPE '#'",
+        "code LIKE 'a!%' ESCAPE esc AND esc LIKE 'b#%' ESCAPE code",
+      ])
+    );
+    expect(withRule(schema)).toEqual([]);
+  });
+
+  test("[137.3] reports each escape word as a column when no LIKE pattern comes before", () => {
+    const refs = checkExpressionColumns("code = escape escape escape escape", kw());
+    expect(refs.map((r) => r.resolved)).toEqual(["code", "escape", "escape", "escape", "escape"]);
+    const found = withRule(grant([{ name: "grant_escapes", expression: "code = escape escape escape escape" }]));
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ entity: "Grant", field: "escape" });
+  });
+
+  test("[137.4] reads a column named escape after a compound LIKE pattern", () => {
+    const refs = checkExpressionColumns("code LIKE 'a' || escape escape escape ESCAPE esc", kw());
+    expect(refs.map((r) => r.written)).toEqual(["code", "escape", "escape", "ESCAPE", "esc"]);
+    expect(refs.map((r) => r.resolved)).toEqual(["code", "escape", "escape", "escape", "esc"]);
+    expect(refs.some((r) => r.quoted)).toBe(false);
+  });
+
+  test("[137.5] returns a second ESCAPE word as a column when an earlier ESCAPE clause ends the LIKE pattern", () => {
+    const a = checkExpressionColumns("code LIKE 'a!%' ESCAPE esc ESCAPE esc", kw());
+    expect(a.map((r) => r.written)).toEqual(["code", "esc", "ESCAPE", "esc"]);
+    expect(a.some((r) => r.quoted)).toBe(false);
+    const b = checkExpressionColumns("code LIKE 'a!%' ESCAPE esc || escape ESCAPE esc", kw());
+    expect(b.map((r) => r.written)).toEqual(["code", "esc", "escape", "ESCAPE", "esc"]);
+    expect(b.some((r) => r.quoted)).toBe(false);
+  });
 });
