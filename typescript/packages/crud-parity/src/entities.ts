@@ -5,6 +5,7 @@
  */
 import {
   Column,
+  DeleteDateColumn,
   Entity,
   JoinColumn,
   JoinTable,
@@ -14,6 +15,8 @@ import {
   OneToOne,
   PrimaryGeneratedColumn,
   Relation,
+  UpdateDateColumn,
+  VersionColumn,
 } from 'typeorm';
 
 @Entity('authors')
@@ -153,4 +156,27 @@ export class Review {
   postId: number;
 }
 
-export const ALL_ENTITIES = [Author, Profile, Post, Comment, Category, Review];
+/** Soft delete and recover (#105): a row with a @DeleteDateColumn. */
+@Entity('memos')
+export class Memo {
+  @PrimaryGeneratedColumn()
+  id: number;
+
+  @Column('int')
+  authorId: number;
+
+  @Column({ type: 'varchar' })
+  text: string;
+
+  @DeleteDateColumn({ type: 'timestamptz', nullable: true })
+  deletedAt: Date | null;
+
+  /** #118: a restore UPDATE on a live row would change these two columns. */
+  @UpdateDateColumn({ type: 'timestamptz' })
+  updatedAt: Date;
+
+  @VersionColumn()
+  version: number;
+}
+
+export const ALL_ENTITIES = [Author, Profile, Post, Comment, Category, Review, Memo];

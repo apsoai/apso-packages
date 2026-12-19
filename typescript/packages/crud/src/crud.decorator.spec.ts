@@ -107,9 +107,13 @@ describe('Crud Decorator', () => {
       );
 
     it('is /:id when no param is marked primary, or only id is', () => {
-      @Crud({ model: { type: TestEntity } })
+      @Crud({ model: { type: TestEntity }, query: { softDelete: true } })
       class Plain {}
-      @Crud({ model: { type: TestEntity }, params: { id: { field: 'slug', type: 'string', primary: true } } })
+      @Crud({
+        model: { type: TestEntity },
+        params: { id: { field: 'slug', type: 'string', primary: true } },
+        query: { softDelete: true },
+      })
       class Renamed {}
 
       for (const controller of [Plain, Renamed]) {
@@ -130,7 +134,7 @@ describe('Crud Decorator', () => {
         workspaceId: { field: 'workspaceId', type: 'number' as const },
         windowStart: { field: 'windowStart', type: 'string' as const, primary: true },
       };
-      @Crud({ model: { type: TestEntity }, params })
+      @Crud({ model: { type: TestEntity }, params, query: { softDelete: true } })
       class Composite {}
 
       expect(paths(Composite)).toEqual({
@@ -145,6 +149,23 @@ describe('Crud Decorator', () => {
         params: ['bucket', 'windowStart'],
         fields: { bucket: 'bucket', windowStart: 'windowStart' },
       });
+    });
+  });
+
+  describe('Recover route', () => {
+    it('[105.3] offers no recover route when soft delete is off', () => {
+      @Crud({ model: { type: TestEntity } })
+      class Unset {}
+      @Crud({ model: { type: TestEntity }, query: { softDelete: false } })
+      class Off {}
+      @Crud({ model: { type: TestEntity }, query: { softDelete: true } })
+      class On {}
+
+      for (const controller of [Unset, Off] as any[]) {
+        const handler = controller.prototype.recoverOneBase;
+        expect(handler && Reflect.getMetadata('path', handler)).toBeUndefined();
+      }
+      expect(Reflect.getMetadata('path', (On as any).prototype.recoverOneBase)).toBe(':id/recover');
     });
   });
 

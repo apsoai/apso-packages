@@ -23,6 +23,7 @@ All four packages must be published together. They share the same version.
 
 - 8 CRUD operations: getMany, getOne, createOne, createMany, updateOne, replaceOne, deleteOne, recoverOne
 - @Crud decorator with route generation and Swagger docs
+- Soft delete recovery (#105): `PATCH /:id/recover` exists only when `query.softDelete` is `true`. `recoverOne` finds the row with deleted rows included, inside the caller's auth filter, restores it and answers 200 with the row, or 404 when no row matches. A row that is not deleted is left as it is: its `@UpdateDateColumn` and `@VersionColumn` values do not change (#118). If the entity metadata read fails, `recoverOne` stops with that error and writes no row (#134). `deleteOne` still hard-deletes when `query.softDelete` is true, so a row reaches the recover route only when the service soft-deletes it.
 - Before/after hooks on all operations
 - 16 filter operators: $eq, $ne, $gt, $gte, $lt, $lte, $starts, $ends, $cont, $excl, $in, $notin, $isnull, $notnull, $between, plus case-insensitive variants ($eqL, $contL, etc.)
 - Field selection with dedup fix (nestjsx/crud issue #777)
@@ -38,10 +39,6 @@ All four packages must be published together. They share the same version.
 - `applySearchConditions()` in typeorm-crud.service.ts:343 is a no-op with console.warn
 - Must support nested AND/OR conditions in the nestjsx/crud `$and`/`$or` format
 - Used by frontends that build complex filter UIs
-
-**Soft delete recovery:**
-- `recoverOne()` in typeorm-crud.service.ts:148 throws "not implemented"
-- Must use TypeORM's `recover()` method for entities with `@DeleteDateColumn`
 
 ### Not Implemented (extended capabilities beyond nestjsx/crud)
 

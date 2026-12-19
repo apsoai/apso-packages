@@ -18,8 +18,9 @@ npm install @apso/domain-events
 
 Peer deps: `@nestjs/common`, `@nestjs/core`, `@nestjs/typeorm`, `typeorm`,
 `rxjs`. Broker SDKs (`@nestjs/microservices` + `kafkajs`, `@aws-sdk/client-sqs`,
-`@aws-sdk/client-eventbridge`) are **optional** and loaded lazily — a
-webhook-only deployment needs none of them.
+`@aws-sdk/client-eventbridge`, and `aws-msk-iam-sasl-signer-js` for Kafka
+with MSK IAM auth) are **optional** and loaded lazily — a webhook-only
+deployment needs none of them.
 
 ## Wire it up
 
@@ -53,12 +54,37 @@ Active destinations are the adapters `EVENTS_DESTINATION` selects at runtime
 | name | env | dependency |
 |---|---|---|
 | `webhook` | `EVENTS_WEBHOOK_URL`, `EVENTS_WEBHOOK_SECRET` | none (native fetch + crypto) |
-| `kafka` | `EVENTS_KAFKA_BROKERS`, `EVENTS_KAFKA_TOPIC` | `@nestjs/microservices` + `kafkajs` (lazy) |
+| `kafka` | `EVENTS_KAFKA_BROKERS`, `EVENTS_KAFKA_TOPIC`, `EVENTS_KAFKA_AUTH` (`none` default, or `msk-iam`, which also needs `AWS_REGION`) | `@nestjs/microservices` + `kafkajs` (lazy), plus `aws-msk-iam-sasl-signer-js` (lazy, msk-iam only) |
 | `sqs` | `AWS_REGION`, `EVENTS_SQS_QUEUE_URL` | `@aws-sdk/client-sqs` (lazy) |
 | `eventbridge` | `AWS_REGION`, `EVENTS_EVENTBRIDGE_BUS` | `@aws-sdk/client-eventbridge` (lazy) |
 
 The webhook adapter signs with [Standard Webhooks](https://www.standardwebhooks.com/)
 (`webhook-id`, `webhook-timestamp`, `webhook-signature: v1,<sig>`).
+
+### Kafka on Amazon MSK with IAM auth
+
+Set `EVENTS_KAFKA_AUTH=msk-iam` to connect to an MSK cluster that uses IAM
+access control. The client then connects over TLS with SASL OAUTHBEARER and
+signs a new IAM token each time kafkajs authenticates.
+
+```bash
+npm install aws-msk-iam-sasl-signer-js
+
+EVENTS_DESTINATION=kafka
+EVENTS_KAFKA_BROKERS=b-1.mycluster.abc123.c2.kafka.us-east-1.amazonaws.com:9098,b-2.mycluster.abc123.c2.kafka.us-east-1.amazonaws.com:9098
+EVENTS_KAFKA_TOPIC=domain-events
+EVENTS_KAFKA_AUTH=msk-iam
+AWS_REGION=us-east-1
+```
+
+- `EVENTS_KAFKA_BROKERS` is the cluster's IAM bootstrap broker list, on port
+  9098.
+- The signer reads credentials from the default AWS credential chain, so the
+  service's role needs permission to connect to the cluster and write to the
+  topic.
+- The client is producer-only, so the role needs no consumer-group permissions.
+- `EVENTS_KAFKA_AUTH` is case-sensitive. Any value other than `none`,
+  `msk-iam` or empty fails the send with an error that lists the valid values.
 
 ### Custom destinations
 

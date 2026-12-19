@@ -141,6 +141,20 @@
         "relationships": []
       },
       "error": { "code": "ENTITY_TABLE_COLLISION", "entity": "member" }
+    },
+    {
+      "name": "ManyToOne back reference declared after a named pointer keeps its foreign key",
+      "schema": {
+        "entities": [
+          { "name": "Workspace", "fields": [{ "name": "label", "type": "text" }] },
+          { "name": "User", "fields": [{ "name": "label", "type": "text" }], "indexes": [{ "fields": ["workspaceId"] }] }
+        ],
+        "relationships": [
+          { "from": "Workspace", "to": "User", "type": "ManyToOne", "to_name": "owner", "nullable": true },
+          { "from": "User", "to": "Workspace", "type": "ManyToOne" }
+        ]
+      },
+      "error": null
     }
   ]
 }

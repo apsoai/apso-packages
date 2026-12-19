@@ -1,4 +1,5 @@
 import pluralize from "pluralize";
+import { checkExpressionColumns } from "./check-expression";
 import {
   RELATIONSHIP_TYPES,
   camelCase,
@@ -187,16 +188,19 @@ export const rules: Rule[] = [
 
   rule("ENTITY_TABLE_COLLISION", "error", (schema, report) => {
     // Pairwise: each later entity is reported once, against the first earlier
-    // entity whose table or case-folded name it shares. Exact duplicates are
-    // DUPLICATE_ENTITY_NAME's case.
+    // entity with a different name whose table or case-folded name it shares.
+    // An exact duplicate is DUPLICATE_ENTITY_NAME's case, so it is never
+    // compared with its own name, but it stays in the set that later entities
+    // are compared with.
     const table = (e: SchemaEntity) =>
       typeof e.table === "string" && e.table ? tableName(e) : snakeCase(e.name);
     const seen: SchemaEntity[] = [];
     for (const b of entitiesOf(schema)) {
       if (typeof b.name !== "string" || !IDENTIFIER.test(b.name)) continue;
-      if (seen.some((a) => a.name === b.name)) continue;
       const bTable = table(b).toLowerCase();
-      const a = seen.find((x) => x.name.toLowerCase() === b.name.toLowerCase() || table(x).toLowerCase() === bTable);
+      const a = seen.find(
+        (x) => x.name !== b.name && (x.name.toLowerCase() === b.name.toLowerCase() || table(x).toLowerCase() === bTable)
+      );
       seen.push(b);
       if (!a) continue;
       const shared = table(a).toLowerCase() === bTable;
@@ -443,6 +447,49 @@ export const rules: Rule[] = [
     }
   }),
 
+  rule("CHECK_UNKNOWN_COLUMN", "error", (schema, report) => {
+    // The columns the CLI DDL creates (apsoai/cli src/lib/ddl/index.ts).
+    const { props } = relationshipProperties(schema);
+    const joinColumns = joinColumnNames(schema);
+    const keywords = new Set([...PG_RESERVED, "between", "unknown"]);
+    for (const entity of entitiesOf(schema)) {
+      const checks = listOf(entity.checks);
+      if (checks.length === 0) continue;
+      const fieldNames = fieldsOf(entity).map((f) => f?.name).filter((n): n is string => typeof n === "string");
+      const columns = new Set(fieldNames);
+      if (!fieldsOf(entity).some((f) => f?.primary)) columns.add("id");
+      if (entity.created_at) columns.add("created_at");
+      if (entity.updated_at) columns.add("updated_at");
+      for (const p of props.get(entity.name)?.values() || []) {
+        if (p.foreignKey) columns.add(p.side.rel.joinColumnName || p.name);
+      }
+      for (const c of joinColumns.get(entity.name) || []) columns.add(c);
+      // OneToOne owner columns, as oneToOneColumns names them, unless joinColumnName replaces the name.
+      for (const rel of relationshipsOf(schema)) {
+        if (rel?.type !== "OneToOne" || rel.from !== entity.name || typeof rel.to !== "string") continue;
+        if ((rel.bi_directional && rel.to_name) || typeof rel.joinColumnName === "string") continue;
+        columns.add(`${camelCase(rel.to_name || rel.to)}Id`);
+      }
+      checks.forEach((check, i) => {
+        if (!check || typeof check !== "object" || typeof check.expression !== "string") return;
+        const label = typeof check.name === "string" && check.name !== "" ? `check "${check.name}"` : `check #${i + 1}`;
+        const seen = new Set<string>();
+        for (const ref of checkExpressionColumns(check.expression, keywords)) {
+          if (columns.has(ref.resolved) || seen.has(ref.resolved)) continue;
+          seen.add(ref.resolved);
+          const sameLetters = ref.quoted ? undefined : [...columns].find((c) => c.toLowerCase() === ref.resolved);
+          const advice = sameLetters
+            ? `Postgres reads ${ref.written} as "${ref.resolved}". Write it as "${sameLetters}" in double quotes.`
+            : "Use one of its columns or remove the check.";
+          report(
+            `Entity "${entity.name}" has ${label}, which names the column "${ref.written}". "${entity.name}" has no such column. ${advice}`,
+            { entity: entity.name, field: ref.written }
+          );
+        }
+      });
+    }
+  }),
+
   rule("REQUIRED_RELATIONSHIP_CYCLE", "error", (schema, report) => {
     // Edge child -> parent for every non-nullable foreign key (relationships are NOT NULL by default).
     const edges: { from: string; to: string; rel: SchemaRelationship }[] = [];
@@ -662,10 +709,35 @@ export const rules: Rule[] = [
   rule("MISSING_TIMESTAMPS", "warning", (schema, report) => {
     for (const entity of entitiesOf(schema)) {
       const names = new Set(fieldsOf(entity).map((f) => f.name));
-      const missing = (["created_at", "updated_at"] as const).filter((k) => entity[k] !== true && !names.has(k));
+      const has = (k: "created_at" | "updated_at") => entity[k] === true || names.has(k);
+      if (entity.appendOnly === true) {
+        if (has("created_at")) continue;
+        report(`Append-only entity "${entity.name}" does not track created_at. Set "created_at": true.`, { entity: entity.name });
+        continue;
+      }
+      const missing = (["created_at", "updated_at"] as const).filter((k) => !has(k));
       if (missing.length === 0) continue;
       report(`Entity "${entity.name}" does not track ${missing.join(" or ")}. Set ${missing.map((k) => `"${k}": true`).join(" and ")} unless rows never change.`, {
         entity: entity.name,
+      });
+    }
+  }),
+  // No fix: removing updated_at drops a column, and a deployed service needs a
+  // migration for that (schema-migration skill).
+  rule("APPEND_ONLY_UPDATED_AT", "warning", (schema, report) => {
+    for (const entity of entitiesOf(schema)) {
+      if (entity.appendOnly !== true) continue;
+      const flag = entity.updated_at === true;
+      const field = fieldsOf(entity).some((f) => f.name === "updated_at");
+      if (!flag && !field) continue;
+      const remove = flag && field
+        ? 'Remove both "updated_at": true and the "updated_at" field.'
+        : flag
+          ? 'Remove "updated_at": true.'
+          : 'Remove the "updated_at" field.';
+      report(`Entity "${entity.name}" is appendOnly, so its rows are never updated and it needs no updated_at. ${remove}`, {
+        entity: entity.name,
+        ...(field ? { field: "updated_at" } : {}),
       });
     }
   }),
