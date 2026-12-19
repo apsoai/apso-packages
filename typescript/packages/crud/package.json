@@ -1,6 +1,6 @@
 {
   "name": "@apso/crud",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "description": "Complete CRUD framework for NestJS with decorators and controllers",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -30,10 +30,10 @@
     "directory": "typescript/packages/crud"
   },
   "dependencies": {
-    "@apso/crud-core": "^1.2.0",
-    "@apso/crud-request": "^1.0.2",
-    "@apso/crud-typeorm": "^1.4.2",
-    "@apso/postgrest-request": "^1.1.0"
+    "@apso/crud-core": "^1.2.1",
+    "@apso/crud-request": "^1.0.4",
+    "@apso/crud-typeorm": "^1.4.4",
+    "@apso/postgrest-request": "^1.1.2"
   },
   "peerDependencies": {
     "@nestjs/common": "^9.0.0 || ^10.0.0 || ^11.0.0",
