@@ -45,7 +45,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.21"
+          go-version-file: go/domainevents/go.mod
 
       # Detect → bump → registry guard → build/test → publish npm (Trusted
       # Publishing, no token) + build PyPI dist. Sets <PKG>_RELEASE /
