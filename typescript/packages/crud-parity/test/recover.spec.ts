@@ -1,26 +1,22 @@
 /**
  * Soft delete recovery (apsoai/apso-packages#105): PATCH /:id/recover.
  *
- * @nestjsx/crud 4.5.0 has no recover route and no softDelete option, so the
- * two apps are compared only where both can answer: PATCH on a controller
- * without soft delete ([105.3]) and reads of a soft-deleted row ([105.6]).
- * The recover route itself is asserted on the @apso app against fixed values.
+ * Runs real HTTP requests against the @apso app, which accepts the PostgREST
+ * dialect only (#154). Each test asserts fixed values.
  */
 import 'reflect-metadata';
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
-import { buildNestjsxModule } from '../src/app-nestjsx';
+import { setAcceptedDialects } from '@apso/crud';
 import { buildApsoModule } from '../src/app-apso';
 import { createSeededDataSource } from '../src/datasource';
 import { Memo } from '../src/entities';
 
 jest.setTimeout(180000);
 
-let refApp: INestApplication;
 let candApp: INestApplication;
-let refDs: DataSource;
 let candDs: DataSource;
 
 const storedMemo = (ds: DataSource, id: number) =>
@@ -34,45 +30,38 @@ const SEEDED_AT = '2020-01-01T00:00:00.000Z';
 const recover = (path: string) => request(candApp.getHttpServer()).patch(path);
 
 beforeAll(async () => {
-  refDs = await createSeededDataSource('ref_recover');
   candDs = await createSeededDataSource('cand_recover');
-
-  const refModule = await Test.createTestingModule({
-    imports: [buildNestjsxModule(async () => refDs)],
-  }).compile();
-  refApp = refModule.createNestApplication();
-  await refApp.init();
 
   const candModule = await Test.createTestingModule({
     imports: [buildApsoModule(async () => candDs)],
   }).compile();
   candApp = candModule.createNestApplication();
-  await candApp.init();
+  setAcceptedDialects(['postgrest']);
+  // Listen on 127.0.0.1, where supertest connects, so no other local process
+  // that holds the same port number can answer (seen as a stray 401).
+  await candApp.listen(0, '127.0.0.1');
 });
 
 afterAll(async () => {
-  await refApp?.close();
+  setAcceptedDialects();
   await candApp?.close();
-  if (refDs?.isInitialized) await refDs.destroy();
   if (candDs?.isInitialized) await candDs.destroy();
 });
 
-// Every test starts from the same two live memos in both apps. Raw SQL,
+// Every test starts from the same two live memos. Raw SQL,
 // because TypeORM drops an explicit value for a generated id, so a second
 // insert would get ids 3 and 4.
 beforeEach(async () => {
-  for (const ds of [refDs, candDs]) {
-    const table = ds
-      .getMetadata(Memo)
-      .tablePath.split('.')
-      .map(part => `"${part}"`)
-      .join('.');
-    await ds.query(`DELETE FROM ${table}`);
-    await ds.query(
-      `INSERT INTO ${table} ("id", "authorId", "text", "version", "updatedAt") VALUES ` +
-        `(1, 1, 'mine', 1, '${SEEDED_AT}'), (2, 2, 'theirs', 1, '${SEEDED_AT}')`,
-    );
-  }
+  const table = candDs
+    .getMetadata(Memo)
+    .tablePath.split('.')
+    .map(part => `"${part}"`)
+    .join('.');
+  await candDs.query(`DELETE FROM ${table}`);
+  await candDs.query(
+    `INSERT INTO ${table} ("id", "authorId", "text", "version", "updatedAt") VALUES ` +
+      `(1, 1, 'mine', 1, '${SEEDED_AT}'), (2, 2, 'theirs', 1, '${SEEDED_AT}')`,
+  );
 });
 
 describe('PATCH /:id/recover', () => {
@@ -95,12 +84,10 @@ describe('PATCH /:id/recover', () => {
   });
 
   it('[105.3] offers no recover route when soft delete is off', async () => {
-    const ref = await request(refApp.getHttpServer()).patch('/posts/1/recover');
-    const cand = await request(candApp.getHttpServer()).patch('/posts/1/recover');
+    const res = await request(candApp.getHttpServer()).patch('/posts/1/recover');
 
-    expect(ref.status).toBe(404);
-    expect(cand.status).toBe(404);
-    expect(cand.body).toEqual(ref.body);
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ statusCode: 404, message: 'Cannot PATCH /posts/1/recover', error: 'Not Found' });
   });
 
   it("[105.4] refuses to recover a row outside the caller's auth filter", async () => {
@@ -127,22 +114,28 @@ describe('PATCH /:id/recover', () => {
     expect(second.body).toMatchObject({ id: 1, deletedAt: null });
   });
 
-  it('[105.6] both apps hide a soft-deleted row from reads', async () => {
-    await softDelete(refDs, 1);
+  it('[105.6] hides a soft-deleted row from reads', async () => {
     await softDelete(candDs, 1);
 
-    const refOne = await request(refApp.getHttpServer()).get('/memos/1');
-    const candOne = await request(candApp.getHttpServer()).get('/memos/1');
-    expect(refOne.status).toBe(404);
-    expect(candOne.status).toBe(404);
-    expect(candOne.body).toEqual(refOne.body);
+    const one = await request(candApp.getHttpServer()).get('/memos/1');
+    expect(one.status).toBe(404);
+    expect(one.body).toEqual({ statusCode: 404, message: 'Memo not found', error: 'Not Found' });
 
-    const refMany = await request(refApp.getHttpServer()).get('/memos');
-    const candMany = await request(candApp.getHttpServer()).get('/memos');
-    expect(refMany.status).toBe(200);
-    expect(candMany.status).toBe(200);
-    expect(candMany.body).toEqual(refMany.body);
-    expect(candMany.body.map((m: Memo) => m.id)).not.toContain(1);
+    const many = await request(candApp.getHttpServer()).get('/memos');
+    expect(many.status).toBe(200);
+    expect(many.body).toEqual([{ id: 2, authorId: 2, text: 'theirs', deletedAt: null, updatedAt: SEEDED_AT, version: 1 }]);
+  });
+
+  it('[154.6] recovers a soft-deleted row and reads it with a PostgREST query', async () => {
+    await softDelete(candDs, 1);
+
+    expect((await request(candApp.getHttpServer()).get('/memos/1?select=id,text')).status).toBe(404);
+
+    expect((await recover('/memos/1/recover')).status).toBe(200);
+
+    const read = await request(candApp.getHttpServer()).get('/memos/1?select=id,text');
+    expect(read.status).toBe(200);
+    expect(read.body).toEqual({ id: 1, text: 'mine' });
   });
 });
 
@@ -199,18 +192,18 @@ describe('PATCH /:id/recover on a row that is not deleted (#118)', () => {
     expect(res.body).toEqual({ statusCode: 404, message: 'Memo not found', error: 'Not Found' });
   });
 
-  it('[118.5] recovers a soft-deleted row when fields leaves out deletedAt', async () => {
+  it('[118.5] recovers a soft-deleted row when select leaves out deletedAt', async () => {
     await softDelete(candDs, 1);
 
-    const res = await recover('/memos/1/recover?fields=text');
+    const res = await recover('/memos/1/recover?select=text');
 
     expect(res.status).toBe(200);
     expect(res.body).toMatchObject({ id: 1, text: 'mine' });
     expect((await storedMemo(candDs, 1))?.deletedAt).toBeNull();
   });
 
-  it('[118.6] keeps the stored values of a live row when fields leaves out deletedAt', async () => {
-    const res = await recover('/memos/1/recover?fields=text');
+  it('[118.6] keeps the stored values of a live row when select leaves out deletedAt', async () => {
+    const res = await recover('/memos/1/recover?select=text');
 
     expect(res.status).toBe(200);
     const stored = await storedMemo(candDs, 1);

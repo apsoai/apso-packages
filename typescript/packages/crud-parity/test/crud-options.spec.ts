@@ -1,18 +1,19 @@
 /**
  * #106: the @Crud options @apso/crud used to accept and ignore. Each scenario
  * of features/106.feature is one test, named by its scenario ID, and runs on
- * its own freshly seeded schemas so no test sees another test's writes.
+ * its own freshly seeded schema so no test sees another test's writes.
  *
- * The reference app is @nestjsx/crud 4.5.0 with the same options. Where the
- * two libraries differ on purpose, the test checks @apso/crud alone and says
- * why (see README.md, "Accepted divergences").
+ * The app is @apso/crud and accepts the PostgREST dialect only (#154). Each
+ * test asserts fixed values. They are the values the @nestjsx/crud 4.5.0
+ * reference app returned for the same options, except where the two
+ * libraries differ on purpose (see README.md, "Accepted divergences").
  */
 import 'reflect-metadata';
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
-import { buildNestjsxModule } from '../src/app-nestjsx';
+import { setAcceptedDialects } from '@apso/crud';
 import { buildApsoModule } from '../src/app-apso';
 import { createSeededDataSource } from '../src/datasource';
 import { Author, Post } from '../src/entities';
@@ -27,29 +28,22 @@ interface Booted {
 
 const booted: Booted[] = [];
 
-async function boot(
-  build: (factory: () => Promise<DataSource>) => any,
-  schema: string,
-  extra: Record<string, unknown> = {},
-): Promise<Booted> {
+/** The @apso/crud app on a fresh schema named after the scenario. */
+async function boot(schema: string, extra: Record<string, unknown> = {}): Promise<Booted> {
   const ds = await createSeededDataSource(schema, extra);
-  const module = await Test.createTestingModule({ imports: [build(async () => ds)] }).compile();
+  const module = await Test.createTestingModule({ imports: [buildApsoModule(async () => ds)] }).compile();
   const app = module.createNestApplication();
-  await app.init();
+  setAcceptedDialects(['postgrest']);
+  // Listen on 127.0.0.1, where supertest connects, so no other local process
+  // that holds the same port number can answer (seen as a stray 401).
+  await app.listen(0, '127.0.0.1');
   const out = { app, ds, schema };
   booted.push(out);
   return out;
 }
 
-/** Both apps on fresh schemas named after the scenario. */
-async function pair(tag: string): Promise<{ ref: Booted; cand: Booted }> {
-  return {
-    ref: await boot(buildNestjsxModule, `opts_${tag}_ref`),
-    cand: await boot(buildApsoModule, `opts_${tag}_cand`),
-  };
-}
-
 afterAll(async () => {
+  setAcceptedDialects();
   for (const { app } of booted) await app.close();
   for (const { ds } of booted) if (ds.isInitialized) await ds.destroy();
 });
@@ -102,81 +96,80 @@ function noReadAfter(queries: string[], write: RegExp): boolean {
   return !queries.slice(at + 1).some((q) => /^SELECT[\s\S]*FROM "[^"]+"\."authors"/i.test(q));
 }
 
+// Fixed reads of the seeded authors with email excluded and active persisted.
+const ADA = { id: 1, name: 'Ada Lovelace', active: true, age: 36 };
+const AUTHORS_NO_EMAIL = [{ id: 1, name: 'Ada Lovelace', active: true, age: 36 }, { id: 2, name: 'Grace Hopper', active: true, age: 85 }, { id: 3, name: 'alan turing', active: false, age: 41 }];
+const AUTHORS_WITH_PROFILE = [{ id: 1, name: 'Ada Lovelace', active: true, age: 36, profile: { id: 1, bio: 'First programmer', website: 'https://ada.dev', authorId: 1 } }, { id: 2, name: 'Grace Hopper', active: true, age: 85, profile: { id: 2, bio: 'COBOL pioneer', website: null, authorId: 2 } }, { id: 3, name: 'alan turing', active: false, age: 41, profile: { id: 3, bio: 'Computability', website: 'https://turing.dev', authorId: 3 } }];
+const AUTHORS_NAME_ACTIVE = [{ id: 1, name: 'Ada Lovelace', active: true }, { id: 2, name: 'Grace Hopper', active: true }, { id: 3, name: 'alan turing', active: false }];
+
 describe('@Crud query.exclude and query.persist', () => {
-  let ref: Booted;
   let cand: Booted;
   beforeAll(async () => {
-    ({ ref, cand } = await pair('reads'));
+    cand = await boot('opts_reads_cand');
   });
 
   it('[106.1] leaves an excluded field out of every read', async () => {
-    for (const path of ['/excluded-authors', '/excluded-authors/1', '/excluded-authors?join=profile']) {
-      const r = await http(ref).get(path);
+    for (const [path, expected] of [
+      ['/excluded-authors', AUTHORS_NO_EMAIL],
+      ['/excluded-authors/1', ADA],
+      ['/excluded-authors?select=*,profile(*)', AUTHORS_WITH_PROFILE],
+    ] as Array<[string, unknown]>) {
       const c = await http(cand).get(path);
-      expect([path, r.status, c.status]).toEqual([path, 200, 200]);
-      for (const row of [...rowsOf(r.body), ...rowsOf(c.body)]) {
+      expect([path, c.status]).toEqual([path, 200]);
+      for (const row of rowsOf(c.body)) {
         expect(row).not.toHaveProperty('email');
         expect(row).toEqual(expect.objectContaining({ id: expect.anything(), name: expect.anything(), active: expect.anything(), age: expect.anything() }));
-        if (path.includes('join=profile')) expect(typeof row.profile).toBe('object');
+        if (path.includes('profile')) expect(typeof row.profile).toBe('object');
       }
-      expect(sortKeys(c.body)).toEqual(sortKeys(r.body));
+      expect(sortKeys(c.body)).toEqual(sortKeys(expected));
     }
   });
 
-  it('[106.2] leaves an excluded field out when the request names it in fields', async () => {
-    const lists = await Promise.all([ref, cand].map((b) => http(b).get('/excluded-authors?fields=name,email')));
-    const ones = await Promise.all([ref, cand].map((b) => http(b).get('/excluded-authors/1?fields=email')));
-    for (const res of [...lists, ...ones]) expect(res.status).toBe(200);
-    for (const res of lists) {
-      expect(res.body.length).toBeGreaterThan(0);
-      for (const row of res.body) expect(keysOf(row)).toEqual(['active', 'id', 'name']);
-    }
-    for (const res of ones) expect(keysOf(res.body)).toEqual(['active', 'id']);
-    expect(sortKeys(lists[1].body)).toEqual(sortKeys(lists[0].body));
-    expect(sortKeys(ones[1].body)).toEqual(sortKeys(ones[0].body));
-
-    const pg = await http(cand).get('/excluded-authors?select=name,email').set('X-Crud-Dialect', 'postgrest');
-    expect(pg.status).toBe(200);
-    expect(pg.body.length).toBeGreaterThan(0);
-    for (const row of pg.body) expect(row).not.toHaveProperty('email');
+  it('[106.2] leaves an excluded field out when the request names it in select', async () => {
+    const list = await http(cand).get('/excluded-authors?select=name,email');
+    const one = await http(cand).get('/excluded-authors/1?select=email');
+    expect([list.status, one.status]).toEqual([200, 200]);
+    expect(list.body.length).toBeGreaterThan(0);
+    for (const row of list.body) expect(keysOf(row)).toEqual(['active', 'id', 'name']);
+    expect(keysOf(one.body)).toEqual(['active', 'id']);
+    expect(sortKeys(list.body)).toEqual(sortKeys(AUTHORS_NAME_ACTIVE));
+    expect(sortKeys(one.body)).toEqual(sortKeys({ id: 1, active: true }));
   });
 
-  it('[106.3] returns a persisted field when the request does not name it in fields', async () => {
-    const r = await http(ref).get('/excluded-authors?fields=name');
-    const c = await http(cand).get('/excluded-authors?fields=name');
-    expect([r.status, c.status]).toEqual([200, 200]);
+  it('[106.3] returns a persisted field when the request does not name it in select', async () => {
+    const c = await http(cand).get('/excluded-authors?select=name');
+    expect(c.status).toBe(200);
     for (const row of c.body) expect(keysOf(row)).toEqual(['active', 'id', 'name']);
     expect(c.body.find((row: any) => row.id === 3)).toMatchObject({ active: false });
-    expect(sortKeys(c.body)).toEqual(sortKeys(r.body));
+    expect(sortKeys(c.body)).toEqual(sortKeys(AUTHORS_NAME_ACTIVE));
   });
 });
 
 /*
- * Cache scenarios run on the @apso/crud app alone. @nestjsx/crud 4.5.0 calls
+ * Cache scenarios. @nestjsx/crud 4.5.0 calls
  * builder.cache(builder.getQueryAndParameters(), ms); TypeORM 0.3 ignores an
  * array as the first argument, so under a DataSource built with cache: true
- * the reference app does not cache and its second read returns "Changed
- * behind the cache" (accepted divergence, README.md).
+ * the reference app did not cache (accepted divergence, README.md).
  */
 describe('@Crud query.cache', () => {
-  const list = '/cached-posts?filter=' + encodeURIComponent('id||$eq||1');
+  const list = '/cached-posts?id=eq.1';
 
   it('[106.4] caches a list query for the configured time', async () => {
-    const cand = await boot(buildApsoModule, 'opts_cache_list', { cache: true });
+    const cand = await boot('opts_cache_list', { cache: true });
     await http(cand).get(list).expect(200);
-    await http(cand).get(list + '&page=1').expect(200);
+    await http(cand).get(list + '&limit=1').expect(200);
 
     await setPostTitle(cand, 1, 'Changed behind the cache');
     expect((await post(cand, 1)).title).toBe('Changed behind the cache');
 
     const bare = await http(cand).get(list);
-    const paged = await http(cand).get(list + '&page=1');
+    const limited = await http(cand).get(list + '&limit=1');
     expect(bare.body.map((p: any) => p.title)).toEqual(['Notes on the Engine']);
-    expect(paged.body.data.map((p: any) => p.title)).toEqual(['Notes on the Engine']);
+    expect(limited.body.map((p: any) => p.title)).toEqual(['Notes on the Engine']);
   });
 
   it('[106.10] caches a single-row read for the configured time', async () => {
-    const cand = await boot(buildApsoModule, 'opts_cache_one', { cache: true });
+    const cand = await boot('opts_cache_one', { cache: true });
     await http(cand).get('/cached-posts/1').expect(200);
 
     await setPostTitle(cand, 1, 'Changed behind the cache');
@@ -186,17 +179,14 @@ describe('@Crud query.cache', () => {
     expect(again.body.title).toBe('Notes on the Engine');
   });
 
-  it('[106.5] skips the cache when the request sends cache=0', async () => {
-    const cand = await boot(buildApsoModule, 'opts_cache_skip', { cache: { alwaysEnabled: true } });
-    await http(cand).get(list).expect(200);
-    await http(cand).get('/cached-posts/1').expect(200);
-
-    await setPostTitle(cand, 1, 'Changed behind the cache');
-
-    const fresh = await http(cand).get(list + '&cache=0');
-    const one = await http(cand).get('/cached-posts/1?cache=0');
-    expect(fresh.body.map((p: any) => p.title)).toEqual(['Changed behind the cache']);
-    expect(one.body.title).toBe('Changed behind the cache');
+  // #154: cache=0 is nestjsx syntax and has no PostgREST form, so the app refuses it.
+  it('[106.5] refuses cache=0 as nestjsx syntax on a list and on a single-row read', async () => {
+    const cand = await boot('opts_cache_skip', { cache: { alwaysEnabled: true } });
+    for (const path of [list + '&cache=0', '/cached-posts/1?cache=0']) {
+      const res = await http(cand).get(path);
+      expect([path, res.status]).toEqual([path, 400]);
+      expect(res.body.message).toContain("'cache' query parameter is nestjsx syntax");
+    }
   });
 });
 
@@ -212,39 +202,33 @@ describe('@Crud routes allowParamsOverride', () => {
   });
 
   it("[106.6] keeps the route parameter's value when the body sends a different one", async () => {
-    const { ref, cand } = await pair('pinned');
-    for (const b of [ref, cand]) {
-      const res = await http(b).patch('/authors/1/posts/1').send({ authorId: 2, views: 7 });
-      expect(res.status).toBe(200);
-      expect(res.body).toMatchObject({ authorId: 1, views: 7 });
-      expect(await post(b, 1)).toMatchObject({ authorId: 1, views: 7 });
-    }
+    const cand = await boot('opts_pinned_cand');
+    const res = await http(cand).patch('/authors/1/posts/1').send({ authorId: 2, views: 7 });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ authorId: 1, views: 7 });
+    expect(await post(cand, 1)).toMatchObject({ authorId: 1, views: 7 });
 
     // A relation object names the column too; it cannot move the row either.
     const viaRelation = await http(cand).patch('/authors/1/posts/1').send({ author: { id: 2 }, views: 9 });
     expect(viaRelation.status).toBe(200);
     expect(await post(cand, 1)).toMatchObject({ authorId: 1, views: 9 });
 
-    for (const b of [ref, cand]) {
-      const res = await http(b).put('/authors/1/posts/4').send(put4(2, 11));
-      expect(res.status).toBe(200);
-      expect(await post(b, 4)).toMatchObject({ authorId: 1, views: 11 });
-    }
+    const put = await http(cand).put('/authors/1/posts/4').send(put4(2, 11));
+    expect(put.status).toBe(200);
+    expect(await post(cand, 4)).toMatchObject({ authorId: 1, views: 11 });
   });
 
   it('[106.7] lets the body override a route parameter when allowParamsOverride is on', async () => {
-    const { ref, cand } = await pair('override');
-    // The reference answers 404 here after it has written the row: it re-reads
-    // with the old route value (README.md). Stored rows are compared instead.
-    const patched = await Promise.all([ref, cand].map((b) => http(b).patch('/override-authors/1/posts/1').send({ authorId: 2 })));
-    for (const b of [ref, cand]) expect(await post(b, 1)).toMatchObject({ authorId: 2 });
-    expect(patched.map((res) => res.status)).toEqual([404, 200]);
-    expect(patched[1].body).toMatchObject({ authorId: 2 });
+    const cand = await boot('opts_override_cand');
+    // The reference answered 404 here after it had written the row: it re-read
+    // with the old route value (README.md). @apso/crud answers 200.
+    const patched = await http(cand).patch('/override-authors/1/posts/1').send({ authorId: 2 });
+    expect(patched.status).toBe(200);
+    expect(patched.body).toMatchObject({ authorId: 2 });
+    expect(await post(cand, 1)).toMatchObject({ authorId: 2 });
 
-    for (const b of [ref, cand]) {
-      await http(b).put('/override-authors/1/posts/4').send(put4(3, 12));
-      expect(await post(b, 4)).toMatchObject({ authorId: 3, views: 12 });
-    }
+    await http(cand).put('/override-authors/1/posts/4').send(put4(3, 12));
+    expect(await post(cand, 4)).toMatchObject({ authorId: 3, views: 12 });
 
     // The primary key is never taken from the body (accepted divergence).
     await cand.ds.query(`UPDATE "${cand.schema}"."posts" SET "authorId" = 1 WHERE "id" = 5`);
@@ -257,44 +241,37 @@ describe('@Crud routes allowParamsOverride', () => {
 
 describe('@Crud routes returnShallow', () => {
   it('[106.9] leaves an excluded field out of a mutation response when returnShallow is off', async () => {
-    const { ref, cand } = await pair('echo');
-    const steps: Array<[string, string, Record<string, unknown>, number]> = [
-      ['post', '/excluded-authors', { name: 'Barbara Liskov', email: 'barbara@example.com', active: true, age: 86 }, 201],
-      ['patch', '/excluded-authors/1', { age: 37 }, 200],
-      ['put', '/excluded-authors/3', { name: 'Alan Turing', email: 'turing@example.com', active: false, age: 41 }, 200],
+    const cand = await boot('opts_echo_cand');
+    const steps: Array<[string, string, Record<string, unknown>, number, unknown]> = [
+      ['post', '/excluded-authors', { name: 'Barbara Liskov', email: 'barbara@example.com', active: true, age: 86 }, 201, { name: 'Barbara Liskov', active: true, age: 86, id: 4 }],
+      ['patch', '/excluded-authors/1', { age: 37 }, 200, { id: 1, name: 'Ada Lovelace', active: true, age: 37 }],
+      ['put', '/excluded-authors/3', { name: 'Alan Turing', email: 'turing@example.com', active: false, age: 41 }, 200, { name: 'Alan Turing', active: false, age: 41, id: 3 }],
     ];
-    for (const [method, path, body, status] of steps) {
-      const r = await (http(ref) as any)[method](path).send(body);
+    for (const [method, path, body, status, expected] of steps) {
       const c = await (http(cand) as any)[method](path).send(body);
-      expect([path, r.status, c.status]).toEqual([path, status, status]);
-      expect(r.body).not.toHaveProperty('email');
+      expect([path, c.status]).toEqual([path, status]);
       expect(c.body).not.toHaveProperty('email');
-      expect(sortKeys(c.body)).toEqual(sortKeys(r.body));
-      if (method === 'post') {
-        for (const b of [ref, cand]) expect((await author(b, c.body.id)).email).toBe('barbara@example.com');
-      }
+      expect(sortKeys(c.body)).toEqual(sortKeys(expected));
+      if (method === 'post') expect((await author(cand, c.body.id)).email).toBe('barbara@example.com');
     }
-    for (const b of [ref, cand]) expect((await author(b, 3)).email).toBe('turing@example.com');
+    expect((await author(cand, 3)).email).toBe('turing@example.com');
   });
 
   it('[106.8] returns the saved row without a second read when returnShallow is on', async () => {
-    const { ref, cand } = await pair('shallow');
-    const steps: Array<[string, string, Record<string, unknown>, number, string, RegExp]> = [
-      ['post', '/shallow-authors', { name: 'Edsger Dijkstra', email: 'edsger@example.com', active: false, age: 72 }, 201, 'edsger@example.com', /^INSERT INTO "[^"]+"\."authors"/i],
-      ['patch', '/shallow-authors/2', { age: 86 }, 200, 'GRACE@example.com', /^UPDATE "[^"]+"\."authors"/i],
-      ['put', '/shallow-authors/3', { name: 'alan turing', email: 'alan@example.com', active: false, age: 42 }, 200, 'alan@example.com', /^UPDATE "[^"]+"\."authors"/i],
+    const cand = await boot('opts_shallow_cand');
+    const steps: Array<[string, string, Record<string, unknown>, number, unknown, RegExp]> = [
+      ['post', '/shallow-authors', { name: 'Edsger Dijkstra', email: 'edsger@example.com', active: false, age: 72 }, 201, { name: 'Edsger Dijkstra', email: 'edsger@example.com', active: false, age: 72, id: 4 }, /^INSERT INTO "[^"]+"\."authors"/i],
+      ['patch', '/shallow-authors/2', { age: 86 }, 200, { id: 2, name: 'Grace Hopper', email: 'GRACE@example.com', active: true, age: 86 }, /^UPDATE "[^"]+"\."authors"/i],
+      ['put', '/shallow-authors/3', { name: 'alan turing', email: 'alan@example.com', active: false, age: 42 }, 200, { name: 'alan turing', email: 'alan@example.com', active: false, age: 42, id: 3 }, /^UPDATE "[^"]+"\."authors"/i],
     ];
-    for (const [method, path, body, status, email, write] of steps) {
-      const r = await (http(ref) as any)[method](path).send(body);
+    for (const [method, path, body, status, expected, write] of steps) {
       let c: any;
       const queries = await logged(cand.ds, async () => {
         c = await (http(cand) as any)[method](path).send(body);
       });
-      expect([path, r.status, c.status]).toEqual([path, status, status]);
-      expect(c.body.email).toBe(email);
-      expect(r.body.email).toBe(email);
+      expect([path, c.status]).toEqual([path, status]);
       if (method !== 'put') expect(noReadAfter(queries, write)).toBe(true);
-      expect(sortKeys(c.body)).toEqual(sortKeys(r.body));
+      expect(sortKeys(c.body)).toEqual(sortKeys(expected));
     }
   });
 });

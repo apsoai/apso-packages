@@ -13,6 +13,7 @@ import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { DataSource, Like } from 'typeorm';
+import { setAcceptedDialects } from '@apso/crud';
 import { ApCommentService, buildApsoModule } from '../src/app-apso';
 import { createSeededDataSource } from '../src/datasource';
 import { Comment } from '../src/entities';
@@ -26,10 +27,14 @@ beforeAll(async () => {
   ds = await createSeededDataSource('concurrent_delete');
   const module = await Test.createTestingModule({ imports: [buildApsoModule(async () => ds)] }).compile();
   app = module.createNestApplication();
-  await app.init();
+  setAcceptedDialects(['postgrest']);
+  // Listen on 127.0.0.1, where supertest connects, so no other local process
+  // that holds the same port number can answer (seen as a stray 401).
+  await app.listen(0, '127.0.0.1');
 });
 
 afterAll(async () => {
+  setAcceptedDialects();
   await app?.close();
   if (ds?.isInitialized) await ds.destroy();
 });

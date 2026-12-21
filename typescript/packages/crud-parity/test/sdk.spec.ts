@@ -12,7 +12,7 @@ import { Controller, INestApplication, Module } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
-import { Crud, CrudAuth } from '@apso/crud';
+import { Crud, CrudAuth, setAcceptedDialects } from '@apso/crud';
 import { ApPostService } from '../src/app-apso';
 import { POST_CRUD_QUERY, SCOPED_AUTH } from '../src/crud-config';
 import { createSeededDataSource } from '../src/datasource';
@@ -66,6 +66,7 @@ class BothDialectsPostController {
     class SdkModule {}
     const mod = await Test.createTestingModule({ imports: [SdkModule] }).compile();
     app = mod.createNestApplication();
+    setAcceptedDialects(['postgrest']);
     await app.listen(0, '127.0.0.1');
     const baseURL = `http://127.0.0.1:${(app.getHttpServer().address() as AddressInfo).port}`;
     client = new sdk.ApsoClient({ baseURL, apiKey: 'k', client: 'fetch' });
@@ -73,6 +74,7 @@ class BothDialectsPostController {
   });
 
   afterAll(async () => {
+    setAcceptedDialects();
     for (const c of [() => app?.close(), () => ds?.destroy()]) {
       try {
         await c();

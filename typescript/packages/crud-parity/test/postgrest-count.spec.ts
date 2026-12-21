@@ -106,6 +106,7 @@ beforeAll(async () => {
   class CountModule {}
   const mod = await Test.createTestingModule({ imports: [CountModule] }).compile();
   app = mod.createNestApplication();
+  setAcceptedDialects(['postgrest']);
   // Listen once on IPv4 loopback. supertest otherwise re-listens on a fresh
   // wildcard port per request, and on a busy machine another process can hold
   // that port number on 127.0.0.1 and answer instead (seen as a stray 401).
@@ -219,16 +220,6 @@ describe('Content-Range and Prefer: count', () => {
     expect(Array.isArray(res.body)).toBe(true);
     expect(ids(res.body)).toEqual([3, 4]);
     expect(res.headers['content-range']).toBe('2-3/6');
-  });
-
-  it('the both-dialects controller is untouched for nestjsx, and gets the headers for PostgREST', async () => {
-    const nx = await get('/posts?limit=2&page=1');
-    expect(nx.status).toBe(200);
-    expect(nx.headers['content-range']).toBeUndefined();
-    expect(nx.body.total).toBe(6);
-    const pg = await get('/posts?limit=2&order=id.asc', { ...EXACT, 'X-Crud-Dialect': 'postgrest' });
-    expect(pg.status).toBe(206);
-    expect(pg.headers['content-range']).toBe('0-1/6');
   });
 });
 
@@ -466,15 +457,10 @@ describe('OpenAPI document for a PostgREST-only controller', () => {
     expect(params.filter((p) => p.in === 'query').map((p) => p.name)).toEqual(['select']);
   });
 
-  it('a controller that accepts both dialects keeps the nestjsx parameters, until setAcceptedDialects narrows the app', () => {
-    const before = parameters(document(), '/posts').map((p) => p.name);
-    expect(before).toEqual(['fields', 'filter', 's', 'sort', 'join', 'limit', 'page', 'offset']);
-    setAcceptedDialects(['postgrest']);
-    const after = parameters(document(), '/posts').map((p) => p.name);
-    expect(after.slice(0, 7)).toEqual(['select', 'order', 'limit', 'offset', 'or', 'and', 'id']);
-    expect(after).not.toContain('filter');
-    setAcceptedDialects();
-    expect(parameters(document(), '/posts').map((p) => p.name)).toEqual(before);
+  it('a controller with no dialects option documents the PostgREST parameters once setAcceptedDialects narrows the app', () => {
+    const names = parameters(document(), '/posts').map((p) => p.name);
+    expect(names.slice(0, 7)).toEqual(['select', 'order', 'limit', 'offset', 'or', 'and', 'id']);
+    for (const nestjsx of ['fields', 'filter', 's', 'sort', 'join', 'page']) expect(names).not.toContain(nestjsx);
   });
 });
 

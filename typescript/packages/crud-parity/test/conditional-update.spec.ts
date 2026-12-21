@@ -7,7 +7,7 @@
  * Runs real HTTP requests against the @apso app on pglite. pglite cannot show
  * two overlapping requests being separated: every request shares one session
  * there, so a row lock does not make the second wait. This spec checks the
- * condition in both dialects and that the read takes the row lock inside the
+ * condition in the PostgREST dialect, the only one the app accepts (#154), and that the read takes the row lock inside the
  * save's transaction. The overlap itself was run on Postgres 16 through a
  * generated service (see the pull request).
  */
@@ -16,6 +16,7 @@ import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
+import { setAcceptedDialects } from '@apso/crud';
 import { buildApsoModule } from '../src/app-apso';
 import { createSeededDataSource } from '../src/datasource';
 import { Comment } from '../src/entities';
@@ -31,31 +32,34 @@ beforeAll(async () => {
   ds = await createSeededDataSource('conditional_update');
   const module = await Test.createTestingModule({ imports: [buildApsoModule(async () => ds)] }).compile();
   app = module.createNestApplication();
-  await app.init();
+  setAcceptedDialects(['postgrest']);
+  // Listen on 127.0.0.1, where supertest connects, so no other local process
+  // that holds the same port number can answer (seen as a stray 401).
+  await app.listen(0, '127.0.0.1');
 });
 
 afterAll(async () => {
+  setAcceptedDialects();
   await app?.close();
   if (ds?.isInitialized) await ds.destroy();
 });
 
 describe('PATCH /:id with a condition', () => {
-  it.each([
-    ['nestjsx', (id: number) => `/comments/${id}?filter=${encodeURIComponent('likes||$eq||0')}`, {}],
-    ['postgrest', (id: number) => `/comments/${id}?likes=eq.0`, { 'X-Crud-Dialect': 'postgrest' }],
-  ])('%s: the first update that ends the condition answers 200, the next one 404', async (_dialect, path, headers) => {
+  it('[154.4] leaves a row unchanged when the PostgREST condition of a conditional update does not match', async () => {
     const id = await fresh();
-    const first = await request(app.getHttpServer()).patch(path(id)).set(headers).send({ likes: 1, text: 'first' });
-    const second = await request(app.getHttpServer()).patch(path(id)).set(headers).send({ likes: 2, text: 'second' });
+    const path = `/comments/${id}?likes=eq.0`;
+    const first = await request(app.getHttpServer()).patch(path).send({ likes: 1, text: 'first' });
+    expect(first.status).toBe(200);
+    const second = await request(app.getHttpServer()).patch(path).send({ likes: 2, text: 'second' });
+    expect(second.status).toBe(404);
 
-    expect([first.status, second.status]).toEqual([200, 404]);
     expect(await comments().findOneBy({ id })).toMatchObject({ likes: 1, text: 'first' });
   });
 
   it('postgrest: a null condition (is.null) is checked the same way', async () => {
     const id = await fresh();
     const path = `/comments/${id}?text=is.null`;
-    const res = await request(app.getHttpServer()).patch(path).set('X-Crud-Dialect', 'postgrest').send({ likes: 9 });
+    const res = await request(app.getHttpServer()).patch(path).send({ likes: 9 });
 
     expect(res.status).toBe(404);
     expect(await comments().findOneBy({ id })).toMatchObject({ likes: 0 });
@@ -82,7 +86,7 @@ describe('PATCH /:id with a condition', () => {
       log: () => undefined,
     };
     try {
-      await request(app.getHttpServer()).patch(`/comments/${id}?filter=${encodeURIComponent('likes||$eq||0')}`).send({ likes: 1 });
+      await request(app.getHttpServer()).patch(`/comments/${id}?likes=eq.0`).send({ likes: 1 });
     } finally {
       (ds as any).logger = logger;
     }
