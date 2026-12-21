@@ -57,7 +57,7 @@ class FieldEncryptionError extends Error {
 ```
 
 - Data keys and index keys must be a `Buffer` of 32 bytes.
-- Every failure throws `FieldEncryptionError`. The messages are `data key must be 32 bytes`, `index key must be 32 bytes`, `key version must be a positive integer`, `unknown envelope format`, `malformed envelope` and `authentication failed`. A message never contains a plaintext, a key, a ciphertext or Node error text.
+- Every failure throws `FieldEncryptionError`. The messages are `data key must be 32 bytes`, `index key must be 32 bytes`, `key version must be a positive integer`, `plaintext must be a string`, `value must be a string`, `unknown envelope format`, `malformed envelope` and `authentication failed`. A message never contains a plaintext, a key, a ciphertext or Node error text.
 - `isEncrypted` checks the format only. It does not decrypt and never throws.
 
 ## LocalDevKmsProvider

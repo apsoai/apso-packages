@@ -23,6 +23,15 @@ export function assertKeyVersion(keyVersion: unknown): asserts keyVersion is num
   }
 }
 
+/**
+ * Throws when the value is not a string primitive. The message never holds the value.
+ */
+export function assertString(value: unknown, label: 'plaintext' | 'value'): asserts value is string {
+  if (typeof value !== 'string') {
+    throw new FieldEncryptionError(`${label} must be a string`);
+  }
+}
+
 /** True when the text is a canonical decimal key version that is a safe integer of 1 or more. */
 export function isKeyVersionText(text: string): boolean {
   return KEY_VERSION.test(text) && Number.isSafeInteger(Number(text));
