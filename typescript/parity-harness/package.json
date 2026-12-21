@@ -2,7 +2,7 @@
   "name": "@apso/crud-parity-harness",
   "private": true,
   "version": "0.0.0",
-  "description": "Differential harness: identical HTTP queries against @nestjsx/crud@4.5.0 and @apso/crud, asserting identical responses (apso-packages#22)",
+  "description": "Harness: HTTP and service tests of @apso/crud with the PostgREST dialect only (apso-packages#153)",
   "scripts": {
     "test": "jest --runInBand",
     "build": "tsc -p tsconfig.json --noEmit",
@@ -16,8 +16,6 @@
     "@nestjs/swagger": "^6.3.0",
     "@nestjs/testing": "^9.4.3",
     "@nestjs/typeorm": "^9.0.1",
-    "@nestjsx/crud": "4.5.0",
-    "@nestjsx/crud-typeorm": "4.5.0",
     "better-sqlite3": "^11.3.0",
     "class-transformer": "^0.5.1",
     "class-validator": "^0.14.1",

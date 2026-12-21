@@ -1,95 +1,82 @@
 /**
- * Cross-dialect access parity (apso-packages#50).
+ * PostgREST access boundary on one @apso/crud app (apso-packages#50, #153).
  *
- * The access boundary for both dialects is @apso/crud's applyJoins
- * options.query.join allowlist. This proves it end-to-end against the REAL
- * engine + a real sqlite DB: the SAME relation, requested once as a nestjsx
- * `join=` and once as a PostgREST embed `select=...,rel(...)`, is honored or
- * denied IDENTICALLY. A PostgREST embed can never reach a relation the
- * nestjsx join path would deny.
+ * The app accepts the PostgREST dialect only. The options.query.join
+ * allowlist governs every PostgREST embed `select=...,rel(...)`. An allowed
+ * relation is embedded. A relation outside the allowlist is refused with a
+ * 400. The engine does not drop it silently. The cases run against the real
+ * engine and a real in-memory sqlite DB, through the service and over HTTP.
  */
-import { INestApplication } from '@nestjs/common';
+import { BadRequestException, INestApplication } from '@nestjs/common';
+import request from 'supertest';
+import { setAcceptedDialects } from '@apso/crud';
 import { TypeOrmCrudService } from '@apso/crud-typeorm';
 import { PostgrestRequestParser } from '@apso/postgrest-request';
 import type { ParsedRequest, CrudRequestOptions } from '@apso/crud-core';
 import { bootApp } from './harness';
-import { AuthorService } from './controllers.apso';
+import { AuthorController, AuthorService, ScopedAuthorController } from './controllers.apso';
 import { Author } from './entities';
 
-// A default ParsedRequest with the given join list + options — the fields the
-// engine reads. parsed.join = [{ field: 'posts' }] is EXACTLY what
-// @apso/crud-request emits for `?join=posts` (the nestjsx dialect).
-function req(join: ParsedRequest['parsed']['join'], options: CrudRequestOptions): ParsedRequest {
-  return {
-    options,
-    parsed: {
-      fields: [],
-      paramsFilter: [],
-      search: {},
-      filter: [],
-      or: [],
-      join,
-      sort: [],
-      limit: 50,
-      offset: 0,
-      page: 1,
-      cache: 0,
-    },
-  } as ParsedRequest;
-}
-
-describe('cross-dialect access parity (#50): join allowlist governs both dialects', () => {
+describe('PostgREST access boundary: the join allowlist governs each embed', () => {
   let app: INestApplication;
   let service: TypeOrmCrudService<Author>;
 
   beforeAll(async () => {
-    // AuthorService injects the Author repo via @InjectRepository, which the
-    // harness's forFeature registers — no controller needed to call getMany.
-    app = await bootApp([], [AuthorService]);
+    app = await bootApp([AuthorController, ScopedAuthorController], [AuthorService]);
     service = app.get(AuthorService);
   });
 
   afterAll(async () => {
-    await app.close();
+    await app?.close();
+    setAcceptedDialects();
   });
 
-  const nestjsxJoin = (opts: CrudRequestOptions) => req([{ field: 'posts' }], opts);
-  const postgrestEmbed = (opts: CrudRequestOptions) =>
+  const postgrestEmbed = (opts: CrudRequestOptions): ParsedRequest =>
     new PostgrestRequestParser(opts).parse({ select: 'id,posts(id,title)' });
 
-  async function postsPopulated(r: ParsedRequest): Promise<boolean> {
+  async function rowsOf(r: ParsedRequest): Promise<Author[]> {
     const res = await service.getMany(r);
-    const rows = (Array.isArray(res) ? res : (res as any).data) as Author[];
-    // Every joined author carries a (possibly empty) posts array; a denied
-    // join leaves the property undefined.
-    return rows.length > 0 && rows.every(a => Array.isArray((a as any).posts));
+    return (Array.isArray(res) ? res : (res as any).data) as Author[];
   }
 
-  it('ALLOWED relation: nestjsx join and PostgREST embed both populate posts', async () => {
-    const opts: CrudRequestOptions = { query: { join: { posts: {} } } };
-    const viaJoin = await postsPopulated(nestjsxJoin(opts));
-    const viaEmbed = await postsPopulated(postgrestEmbed(opts));
-    expect(viaJoin).toBe(true);
-    expect(viaEmbed).toBe(true);
-    expect(viaEmbed).toBe(viaJoin); // identical access
+  it('[153.1] embeds an allowlisted relation on an app that accepts PostgREST only', async () => {
+    const rows = await rowsOf(postgrestEmbed({ query: { join: { posts: {} } } }));
+    expect(rows.length).toBeGreaterThan(0);
+    for (const a of rows) expect(Array.isArray((a as any).posts)).toBe(true);
   });
 
-  it('DENIED relation (empty allowlist): both dialects deny posts identically', async () => {
-    const opts: CrudRequestOptions = { query: { join: {} } };
-    const viaJoin = await postsPopulated(nestjsxJoin(opts));
-    const viaEmbed = await postsPopulated(postgrestEmbed(opts));
-    expect(viaJoin).toBe(false);
-    expect(viaEmbed).toBe(false);
-    expect(viaEmbed).toBe(viaJoin); // identical denial
+  it('[153.2] refuses a PostgREST embed when the join allowlist is empty', async () => {
+    const call = rowsOf(postgrestEmbed({ query: { join: {} } }));
+    await expect(call).rejects.toThrow(BadRequestException);
+    await expect(call).rejects.toThrow("'posts' cannot be embedded here. Embeddable relations: none.");
   });
 
-  it('DENIED relation (allowlist omits posts): both dialects deny posts identically', async () => {
-    // posts exists as a real relation but is not on the allowlist.
-    const opts: CrudRequestOptions = { query: { join: { 'posts.comments': {} } } };
-    const viaJoin = await postsPopulated(nestjsxJoin(opts));
-    const viaEmbed = await postsPopulated(postgrestEmbed(opts));
-    expect(viaJoin).toBe(false);
-    expect(viaEmbed).toBe(false);
-    expect(viaEmbed).toBe(viaJoin);
+  it('[153.3] refuses a PostgREST embed of a relation that the join allowlist omits', async () => {
+    const call = rowsOf(postgrestEmbed({ query: { join: { 'posts.comments': {} } } }));
+    await expect(call).rejects.toThrow(BadRequestException);
+    await expect(call).rejects.toThrow(
+      "'posts' cannot be embedded here. Embeddable relations: posts.comments.",
+    );
+  });
+
+  it('[153.4] refuses a nested embed outside the scoped controller allowlist over HTTP', async () => {
+    const res = await request(app.getHttpServer()).get('/scoped-authors?select=id,posts(id,comments(id))');
+    expect(res.status).toBe(400);
+    expect(res.body.message).toBe("'posts.comments' cannot be embedded here. Embeddable relations: posts.");
+  });
+
+  it('[153.11] returns embedded posts over HTTP on the PostgREST-only app', async () => {
+    const res = await request(app.getHttpServer()).get('/authors?select=id,posts(id,title)&limit=2');
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual([
+      {
+        id: 1,
+        posts: [
+          { id: 1, title: 'Intro to CRUD' },
+          { id: 2, title: 'Advanced Joins' },
+        ],
+      },
+      { id: 2, posts: [{ id: 3, title: 'Draft thoughts' }] },
+    ]);
   });
 });

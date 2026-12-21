@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Repack the four @apso crud packages (publish artifacts) into ./vendor and
+# Repack the five @apso crud packages (publish artifacts) into ./vendor and
 # reinstall them, so the harness tests exactly what npm publish would ship
 # and all peers (typeorm, @nestjs/*) resolve to the harness's own copies.
 set -euo pipefail
