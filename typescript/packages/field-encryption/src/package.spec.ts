@@ -7,7 +7,10 @@ describe('package layout', () => {
     const pkg = JSON.parse(readFileSync(join(__dirname, '..', 'package.json'), 'utf8'));
     expect(pkg.name).toBe('@apso/field-encryption');
     expect(pkg.dependencies).toBeUndefined();
-    expect(pkg.peerDependencies).toBeUndefined();
+    expect(Object.keys(pkg.peerDependencies ?? {}).sort()).toEqual(['@aws-sdk/client-kms', '@google-cloud/kms']);
+    for (const name of Object.keys(pkg.peerDependencies)) {
+      expect(pkg.peerDependenciesMeta?.[name]).toEqual({ optional: true });
+    }
     expect(pkg.optionalDependencies).toBeUndefined();
     expect(pkg.license).toBe('Apache-2.0');
 

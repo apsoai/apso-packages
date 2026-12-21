@@ -139,7 +139,7 @@ Feature: Envelope format, blind index and KMS provider interface in @apso/field-
   Scenario: [100.15] Ship the package with the domain-events layout and no runtime dependencies
     Given typescript/packages/field-encryption/package.json
     Then its "name" is "@apso/field-encryption"
-    And it has no "dependencies", no "peerDependencies" and no "optionalDependencies"
+    And it has no "dependencies", no "optionalDependencies" and no "peerDependencies" other than the two optional KMS SDKs
     And its "license" is "Apache-2.0"
     And src/index.ts exports encryptValue, decryptValue, isEncrypted, blindIndex, LocalDevKmsProvider and FieldEncryptionError
     And typescript/package.json lists "packages/field-encryption" in workspaces and "-w @apso/field-encryption" in the build script
