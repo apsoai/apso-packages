@@ -8,6 +8,7 @@ import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
+import { setAcceptedDialects } from '@apso/crud';
 import { buildApsoModule } from '../src/app-apso';
 import { createSeededDataSource } from '../src/datasource';
 
@@ -24,10 +25,12 @@ beforeAll(async () => {
   await ds.query(`UPDATE "${SCHEMA}"."posts" SET "views" = "views" WHERE "id" IN (1, 2)`);
   const mod = await Test.createTestingModule({ imports: [buildApsoModule(async () => ds)] }).compile();
   app = mod.createNestApplication();
+  setAcceptedDialects(['postgrest']);
   await app.init();
 });
 
 afterAll(async () => {
+  setAcceptedDialects();
   for (const c of [() => app?.close(), () => ds?.destroy()]) {
     try {
       await c();
@@ -60,14 +63,13 @@ it('the heap order differs from id order (so the paging tests can fail)', async 
   expected = [...heap].sort((a, b) => a - b);
   expect(heap).not.toEqual(expected);
 
-  const unpaged = await request(app.getHttpServer()).get('/posts?sort=id,ASC');
+  const unpaged = await request(app.getHttpServer()).get('/posts?order=id.asc');
   expect(ids(unpaged.body)).toEqual(expected);
 });
 
 it.each([
-  ['nestjsx', '/posts'],
+  ['no query', '/posts'],
   ['PostgREST', '/posts?select=id'],
-  ['nestjsx with a join', '/posts?join=comments'],
   ['PostgREST with an embed', '/posts?select=id,comments(id)'],
 ])('pages with no sort return every row once in id order (%s)', async (_name, path) => {
   expect(await pageAll(path)).toEqual(expected);

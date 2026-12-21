@@ -7,11 +7,12 @@
  *    pagination_count, resource_embedding pages, fetched 2026-07-30) against
  *    the known seed. Assertions: status, bare-array shape (no envelope),
  *    row ids in order (or as sets for embeds), selected-field shape.
- * 2. EQUIVALENCE — the same logical query in both dialects against the SAME
- *    @apso app must return the same rows. Dialect-independent truth.
- * 3. ACCESS — embeds must honor the same auth guards, CrudAuth scoping, and
- *    join allowlist as the nestjsx join path. No access difference between
- *    dialects.
+ * 2. EQUIVALENCE — each logical query that once ran in both dialects now
+ *    runs in PostgREST only (#154) and must return a fixed row list. The ids
+ *    are the rows both dialects returned before nestjsx was removed.
+ * 3. ACCESS — embeds and filters must honor the auth guard, CrudAuth scoping
+ *    and the join allowlist. Each case asserts a fixed status and, for a 200,
+ *    a fixed row list.
  *
  * Seed reference (posts): 1:views100/pub/body 2:250/pub/null 3:999/pub/body
  * 4:10/unpub/body 5:250/unpub/body 6:0/pub/null. Comments likes>5: c2(p1),
@@ -84,38 +85,41 @@ export const POSTGREST_CONFORMANCE: ConformanceCase[] = [
   { id: 'pg-non-allowlisted-embed', path: '/posts?select=id,reviews(id)&order=id.asc', status: 400 },
 ];
 
-/** Same logical query, both dialects, same @apso app -> same rows. */
-export interface EquivalencePair {
+/** A query that once ran in both dialects, now PostgREST only, with fixed rows. */
+export interface EquivalenceCase {
   id: string;
   postgrest: string;
-  nestjsx: string;
+  /** Expected root row ids, in order. */
+  ids: number[];
 }
 
-export const CROSS_DIALECT_EQUIVALENCE: EquivalencePair[] = [
-  { id: 'eqv-eq', postgrest: '/posts?views=eq.250&order=id.asc', nestjsx: '/posts?filter=views||$eq||250&sort=id,ASC' },
-  { id: 'eqv-in', postgrest: '/posts?views=in.(100,250)&order=id.asc', nestjsx: '/posts?filter=views||$in||100,250&sort=id,ASC' },
-  { id: 'eqv-ilike-contL', postgrest: '/posts?title=ilike.*engine*&order=id.asc', nestjsx: '/posts?filter=title||$contL||engine&sort=id,ASC' },
-  { id: 'eqv-isnull', postgrest: '/posts?body=is.null&order=id.asc', nestjsx: '/posts?filter=body||$isnull&sort=id,ASC' },
-  { id: 'eqv-or', postgrest: '/posts?or=(views.eq.100,views.eq.999)&order=id.asc', nestjsx: '/posts?or=views||$eq||100&or=views||$eq||999&sort=id,ASC' },
-  { id: 'eqv-sort', postgrest: '/posts?order=views.desc,id.asc', nestjsx: '/posts?sort=views,DESC&sort=id,ASC' },
-  { id: 'eqv-limit-offset', postgrest: '/posts?order=id.asc&limit=2&offset=2', nestjsx: '/posts?sort=id,ASC&limit=2&offset=2' },
-  { id: 'eqv-select-fields', postgrest: '/posts?select=id,title&order=id.asc', nestjsx: '/posts?fields=title&sort=id,ASC' },
-  { id: 'eqv-embed-join', postgrest: '/posts?select=id,author(name)&order=id.asc', nestjsx: '/posts?fields=id&join=author||name&sort=id,ASC' },
-  { id: 'eqv-nested', postgrest: '/comments?select=id,post(id,author(name))&order=id.asc', nestjsx: '/comments?fields=id&join=post||id&join=post.author||name&sort=id,ASC' },
+export const CROSS_DIALECT_EQUIVALENCE: EquivalenceCase[] = [
+  { id: 'eqv-eq', postgrest: '/posts?views=eq.250&order=id.asc', ids: [2, 5] },
+  { id: 'eqv-in', postgrest: '/posts?views=in.(100,250)&order=id.asc', ids: [1, 2, 5] },
+  { id: 'eqv-ilike-contL', postgrest: '/posts?title=ilike.*engine*&order=id.asc', ids: [1, 4] },
+  { id: 'eqv-isnull', postgrest: '/posts?body=is.null&order=id.asc', ids: [2, 6] },
+  { id: 'eqv-or', postgrest: '/posts?or=(views.eq.100,views.eq.999)&order=id.asc', ids: [1, 3] },
+  { id: 'eqv-sort', postgrest: '/posts?order=views.desc,id.asc', ids: [3, 2, 5, 1, 4, 6] },
+  { id: 'eqv-limit-offset', postgrest: '/posts?order=id.asc&limit=2&offset=2', ids: [3, 4] },
+  { id: 'eqv-select-fields', postgrest: '/posts?select=id,title&order=id.asc', ids: [1, 2, 3, 4, 5, 6] },
+  { id: 'eqv-embed-join', postgrest: '/posts?select=id,author(name)&order=id.asc', ids: [1, 2, 3, 4, 5, 6] },
+  { id: 'eqv-nested', postgrest: '/comments?select=id,post(id,author(name))&order=id.asc', ids: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] },
 ];
 
-/** Access must be identical across dialects: guards, scoping, allowlist. */
+/** Access rules: the guard, scoping and the allowlist, with a fixed answer. */
 export interface AccessCase {
   id: string;
-  kind: 'status-parity' | 'row-parity';
   postgrest: string;
-  nestjsx: string;
+  /** Expected HTTP status. */
+  status: number;
+  /** Expected root row ids, in order, for a 200. */
+  ids?: number[];
   headers?: Record<string, string>;
 }
 
 export const ACCESS_PARITY: AccessCase[] = [
-  { id: 'acc-guard-denied', kind: 'status-parity', postgrest: '/secure-posts?select=id', nestjsx: '/secure-posts?fields=id' },
-  { id: 'acc-guard-allowed-embed', kind: 'row-parity', postgrest: '/secure-posts?select=id,author(name)&order=id.asc', nestjsx: '/secure-posts?fields=id&join=author||name&sort=id,ASC', headers: { 'x-test-auth': 'letmein' } },
-  { id: 'acc-scope-rows', kind: 'row-parity', postgrest: '/scoped-posts?select=id&order=id.asc', nestjsx: '/scoped-posts?fields=id&sort=id,ASC' },
-  { id: 'acc-scope-cannot-widen', kind: 'row-parity', postgrest: '/scoped-posts?select=id&authorId=eq.2&order=id.asc', nestjsx: '/scoped-posts?fields=id&filter=authorId||$eq||2&sort=id,ASC' },
+  { id: 'acc-guard-denied', postgrest: '/secure-posts?select=id', status: 401 },
+  { id: 'acc-guard-allowed-embed', postgrest: '/secure-posts?select=id,author(name)&order=id.asc', status: 200, ids: [1, 2, 3, 4, 5, 6], headers: { 'x-test-auth': 'letmein' } },
+  { id: 'acc-scope-rows', postgrest: '/scoped-posts?select=id&order=id.asc', status: 200, ids: [1, 4] },
+  { id: 'acc-scope-cannot-widen', postgrest: '/scoped-posts?select=id&authorId=eq.2&order=id.asc', status: 200, ids: [] },
 ];

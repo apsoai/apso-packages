@@ -4,7 +4,7 @@ Differential parity suite: `@apso/crud` vs `@nestjsx/crud@4.5.0` (the version pl
 
 ## How it works
 
-Two minimal NestJS 9 apps (matching platform/server's Nest major) boot in-process over one shared pglite instance with per-app Postgres schemas (`ref` / `cand`) seeded identically. Every case in `src/matrix.ts` (76 read cases: joins incl. nested and eager, all 22 filter operators, or=, s= search, sort, pagination, getOne, guarded routes) plus the 15-step mutation battery in `test/mutations.spec.ts` runs against both apps; responses are normalized and diffed. Each case is its own jest test, and `parity-report.json` is written with every mismatch for issue filing.
+Two minimal NestJS 9 apps (matching platform/server's Nest major) boot in-process over one shared pglite instance with per-app Postgres schemas (`ref` / `cand`) seeded identically. Every case in `src/matrix.ts` (76 read cases: joins incl. nested and eager, all 22 filter operators, or=, s= search, sort, pagination, getOne, guarded routes) runs against both apps; responses are normalized and diffed. The other specs (`test/mutations.spec.ts`, `test/crud-options.spec.ts`, `test/recover.spec.ts` and the rest) boot the @apso/crud app alone with `setAcceptedDialects(['postgrest'])`, send PostgREST queries only and assert fixed values (#154). Each case is its own jest test, and `parity-report.json` is written with every mismatch for issue filing.
 
 ## Run
 
@@ -23,7 +23,7 @@ npm test
 ## Accepted divergences
 
 - **Timestamps in mutation responses (#44).** On create and replace, nestjsx re-reads the row and returns a posted UTC instant shifted through the server's time zone; @apso/crud returns the instant as posted.
-- **query.cache (#106).** nestjsx calls `builder.cache(builder.getQueryAndParameters(), ms)`. TypeORM 0.3 ignores an array as the first argument, so under a DataSource built with `cache: true` nestjsx does not cache. @apso/crud calls `cache(ms)`, which does. `test/crud-options.spec.ts` checks caching (106.4, 106.5, 106.10) on @apso/crud alone.
+- **query.cache (#106).** nestjsx calls `builder.cache(builder.getQueryAndParameters(), ms)`. TypeORM 0.3 ignores an array as the first argument, so under a DataSource built with `cache: true` nestjsx does not cache. @apso/crud calls `cache(ms)`, which does. `test/crud-options.spec.ts` checks caching (106.4, 106.10) on @apso/crud alone. `cache=0` is nestjsx syntax with no PostgREST form, so 106.5 checks that the app refuses it with a 400 (#154).
 - **Primary key under allowParamsOverride (#106).** nestjsx lets a body `id` win when `allowParamsOverride` is on, so PATCH /posts/1 with `{"id": 3}` writes row 3. @apso/crud always takes the primary key from the route; only other route params can be overridden (106.7).
 - **Reference 404 under allowParamsOverride (#106).** After writing an overridden route value, nestjsx re-reads with the old route value and answers 404 for the PATCH or PUT it just committed. @apso/crud answers 200 with the saved row. 106.7 compares stored rows.
 - **Relation object for a route column (#106).** With `allowParamsOverride` off, @apso/crud drops a body relation whose join column is a route param (`{"author": {"id": 2}}` on /authors/1/posts/1), so the route value is saved. nestjsx saves the relation.
