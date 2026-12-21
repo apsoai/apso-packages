@@ -271,6 +271,23 @@ check_ts_deps() { # <path> <id> <name> <version>
 }
 
 # --- per-package publish (return non-zero on failure) ---------------------------
+# Publish <path> with Trusted Publishing (OIDC). Blank NODE_AUTH_TOKEN and an empty
+# userconfig so no token placeholder from setup-node can shadow OIDC (that produced
+# E404 in apsoai/cli). npm's output goes to stderr. On ENEEDAUTH, print one ::error::
+# line that names the missing npm Trusted Publisher. Returns npm's exit status.
+npm_publish() { # <path> <npm-name> <id> <version>
+  local path="$1" name="$2" id="$3" v="$4" npmrc out status
+  npmrc=$(mktemp) || return 1
+  out=$(mktemp) || { rm -f "$npmrc"; return 1; }
+  ( cd "$path" && NODE_AUTH_TOKEN='' NPM_CONFIG_USERCONFIG="$npmrc" npm publish --access public ) >"$out" 2>&1
+  status=$?
+  cat "$out" >&2
+  if [ "$status" -ne 0 ] && grep -q ENEEDAUTH "$out"; then
+    echo "::error::[$id] npm publish of $name@$v failed with ENEEDAUTH: add the npm Trusted Publisher for $name on npmjs.com (Settings > Trusted Publisher > GitHub Actions: organization apsoai, repository apso-packages, workflow auto-release.yml, no environment, npm publish allowed). See RELEASING.md." >&2
+  fi
+  rm -f "$npmrc" "$out"
+  return "$status"
+}
 do_ts() { # <version> <path> <npm-name> <id>
   local v="$1" path="$2" name="$3" id="$4"
   # Never publish a dependent when a workspace dependency failed earlier in this run.
@@ -293,15 +310,10 @@ do_ts() { # <version> <path> <npm-name> <id>
   if npm view "$name@$v" version >/dev/null 2>&1; then
     echo "[$id] $name@$v already on npm — skip publish"
   else
-    # Trusted Publishing (OIDC). Blank NODE_AUTH_TOKEN and an empty userconfig so no
-    # token placeholder from setup-node can shadow OIDC (that produced E404 in apsoai/cli).
-    local npmrc; npmrc=$(mktemp)
-    if ! ( cd "$path" && NODE_AUTH_TOKEN='' NPM_CONFIG_USERCONFIG="$npmrc" npm publish --access public ); then
-      rm -f "$npmrc"
+    if ! npm_publish "$path" "$name" "$id" "$v"; then
       cp "$pkg_backup" "$path/package.json"; rm -f "$pkg_backup"
       return 1
     fi
-    rm -f "$npmrc"
   fi
   rm -f "$pkg_backup"
 }
@@ -436,6 +448,7 @@ case "$PHASE" in
   pin-siblings) shift; pin_siblings "$@";; # pin-siblings <package dir>
   check-order) verify_pkg_order;;
   check-deps) shift; check_ts_deps "$@";; # check-deps <path> <id> <name> <version>
+  publish-npm) shift; npm_publish "$@";; # publish-npm <path> <npm-name> <id> <version>
   finalize) finalize;;
   *) echo "unknown phase: $PHASE" >&2; exit 1;;
 esac
