@@ -8,8 +8,9 @@
  *
  * Core surface (this file): select, ?column=op.value filters, order,
  * limit/offset. Resource embedding (select=...,rel(...)) is layered on in
- * the @apso/crud join path (see #50). Advanced operators (cs/cd/ov/fts,
- * or=()/and=(), JSON path) are deferred (#54).
+ * the @apso/crud join path (see #50). or=()/and=() groups are #56. The array
+ * and range operators cs, cd and ov are #54. fts and JSON paths are not
+ * supported.
  *
  * Client-safe: depends only on @apso/crud-core, no @nestjs / server code.
  */
@@ -31,8 +32,9 @@ import {
 const RESERVED = new Set(['select', 'order', 'limit', 'offset', 'and', 'or']);
 
 /**
- * PostgREST operator -> @apso FilterOperator. Only the CORE set (#49);
- * cs/cd/ov/fts/range and logical grouping are deferred (#54).
+ * PostgREST operator -> @apso FilterOperator. The core set (#49) plus the
+ * array and range operators cs, cd and ov (#54). fts and the range operators
+ * sl, sr, nxl, nxr and adj are not supported.
  */
 const OP_MAP: Record<string, FilterOperator> = {
   eq: '$eq',
@@ -44,7 +46,20 @@ const OP_MAP: Record<string, FilterOperator> = {
   like: '$like',
   ilike: '$ilike',
   in: '$in',
+  cs: '$cs',
+  cd: '$cd',
+  ov: '$ov',
 };
+
+/** The array and range operators (#54). Their value is a literal, never coerced. */
+const LITERAL_OPS = new Set(['cs', 'cd', 'ov']);
+
+/**
+ * An array literal {a,b}, a range literal [a,b) / [a,b] / (a,b] / (a,b), or
+ * the empty range literal. Postgres casts the bound value to the column type,
+ * so only the shape is checked here.
+ */
+const ARRAY_OR_RANGE_LITERAL = /^(\{[\s\S]*\}|[[(][\s\S]*,[\s\S]*[\])]|empty)$/i;
 
 /** not.<op> -> the negated @apso operator, where a direct negation exists. */
 const NOT_MAP: Record<string, FilterOperator> = {
@@ -58,6 +73,9 @@ const NOT_MAP: Record<string, FilterOperator> = {
   gte: '$lt',
   lt: '$gte',
   lte: '$gt',
+  cs: '$ncs',
+  cd: '$ncd',
+  ov: '$nov',
 };
 
 const unsupported = (feature: string, token: string, instead: string) =>
@@ -276,7 +294,10 @@ export class PostgrestRequestParser {
     );
   }
 
-  /** Split on commas that are NOT inside parentheses or double quotes. */
+  /**
+   * Split on commas that are NOT inside parentheses, braces or double quotes.
+   * Braces hold an array literal: or=(tags.cs.{a,b},id.eq.5) (#54).
+   */
   private splitTopLevel(s: string): string[] {
     const out: string[] = [];
     let depth = 0;
@@ -287,8 +308,8 @@ export class PostgrestRequestParser {
       // reserved characters): or=(name.eq."Doe, Jane",age.gt.3).
       if (ch === '"') { quoted = !quoted; cur += ch; }
       else if (quoted) cur += ch;
-      else if (ch === '(') { depth++; cur += ch; }
-      else if (ch === ')') { depth--; cur += ch; }
+      else if (ch === '(' || ch === '{') { depth++; cur += ch; }
+      else if (ch === ')' || ch === '}') { depth--; cur += ch; }
       else if (ch === ',' && depth === 0) { out.push(cur); cur = ''; }
       else cur += ch;
     }
@@ -437,6 +458,17 @@ export class PostgrestRequestParser {
       const pattern = rest.replace(/\*/g, '%');
       const operator = negated ? NOT_MAP[op] : OP_MAP[op];
       return { field, operator, value: pattern };
+    }
+
+    if (LITERAL_OPS.has(op)) {
+      // Checked after a group's double quotes are removed, so
+      // or=(period.cs."[6,8)",...) passes the range literal [6,8).
+      if (!ARRAY_OR_RANGE_LITERAL.test(rest.trim())) {
+        throw new RequestQueryException(
+          `${op} expects an array literal {a,b} or a range literal [a,b) for '${field}', got '${rest}'`,
+        );
+      }
+      return { field, operator: negated ? NOT_MAP[op] : OP_MAP[op], value: rest.trim() };
     }
 
     const mapped = negated ? NOT_MAP[op] : OP_MAP[op];

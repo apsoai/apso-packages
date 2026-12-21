@@ -7,7 +7,7 @@
  * substrings for $cont/$excl.
  */
 import { DataSource } from 'typeorm';
-import { Author, Category, Comment, Post, Profile, Review } from './entities';
+import { Author, Category, Comment, Listing, Post, Profile, Review } from './entities';
 
 export async function seed(ds: DataSource, schema: string): Promise<void> {
   const authors = ds.getRepository(Author);
@@ -69,5 +69,14 @@ export async function seed(ds: DataSource, schema: string): Promise<void> {
     { id: 1, rating: 5, text: 'seminal', authorId: 2, postId: 1 },
     { id: 2, rating: 3, text: 'dense', authorId: 3, postId: 1 },
     { id: 3, rating: 4, text: 'historic', authorId: 1, postId: 3 },
+  ]);
+
+  // #54: array (tags) and range (period) columns for cs, cd and ov.
+  await ds.getRepository(Listing).insert([
+    { id: 1, authorId: 1, tags: ['red', 'blue'], period: '[1,10)' },
+    { id: 2, authorId: 2, tags: ['red'], period: '[5,15)' },
+    { id: 3, authorId: 1, tags: [], period: '[20,30)' },
+    { id: 4, authorId: 2, tags: ['blue', 'green'], period: '[12,18)' },
+    { id: 5, authorId: 1, tags: ['green'], period: '[30,40)' },
   ]);
 }

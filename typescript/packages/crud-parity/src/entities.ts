@@ -179,4 +179,20 @@ export class Memo {
   version: number;
 }
 
-export const ALL_ENTITIES = [Author, Profile, Post, Comment, Category, Review, Memo];
+/** Array and range operators cs, cd and ov (#54): a text[] and an int4range column. */
+@Entity('listings')
+export class Listing {
+  @PrimaryGeneratedColumn()
+  id: number;
+
+  @Column('int')
+  authorId: number;
+
+  @Column('text', { array: true })
+  tags: string[];
+
+  @Column({ type: 'int4range' })
+  period: string;
+}
+
+export const ALL_ENTITIES = [Author, Profile, Post, Comment, Category, Review, Memo, Listing];
