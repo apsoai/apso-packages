@@ -176,3 +176,60 @@ describe('blindIndex', () => {
     expectError(() => blindIndex('Jane', stringKey, 1), 'index key must be 32 bytes');
   });
 });
+
+const nonStrings: unknown[] = [
+  123456789,
+  null,
+  undefined,
+  true,
+  {},
+  new String('Jane'),
+  Buffer.from('Jane'),
+  new Uint8Array([74, 97, 110, 101]),
+];
+
+describe('string input check', () => {
+  it('[123.1] encrypts and blind indexes a string after the type check is added', () => {
+    const dataKey = randomBytes(32);
+    const indexKey = randomBytes(32);
+    const e = encryptValue('123-45-6789', dataKey, 1);
+    expect(decryptValue(e, dataKey)).toBe('123-45-6789');
+    expect(blindIndex('', indexKey, 1)).toMatch(/^b1:1:[0-9a-f]{64}$/);
+  });
+
+  it('[123.2] rejects a plaintext that is not a string in encryptValue', () => {
+    const dataKey = randomBytes(32);
+    for (const v of nonStrings) {
+      const err = expectError(() => encryptValue(v as unknown as string, dataKey, 1), 'plaintext must be a string');
+      expect(err.message).toBe('plaintext must be a string');
+    }
+  });
+
+  it('[123.3] keeps a non-string plaintext and Node error text out of the encryptValue error', () => {
+    const dataKey = randomBytes(32);
+    const err = expectError(
+      () => encryptValue(123456789 as unknown as string, dataKey, 1),
+      'plaintext must be a string',
+    );
+    expect(err.message).not.toContain('123456789');
+    expect(err.message).not.toContain('ERR_INVALID_ARG_TYPE');
+    expect(err.message).not.toContain('Received');
+  });
+
+  it('[123.4] rejects a value that is not a string in blindIndex', () => {
+    const indexKey = randomBytes(32);
+    for (const v of nonStrings) {
+      const err = expectError(() => blindIndex(v as unknown as string, indexKey, 1), 'value must be a string');
+      expect(err.message).toBe('value must be a string');
+    }
+  });
+
+  it('[123.5] keeps a non-string value and Node error text out of the blindIndex error', () => {
+    const indexKey = randomBytes(32);
+    const err = expectError(() => blindIndex(123456789 as unknown as string, indexKey, 1), 'value must be a string');
+    expect(err).not.toBeInstanceOf(TypeError);
+    expect(err.message).not.toContain('123456789');
+    expect(err.message).not.toContain('ERR_INVALID_ARG_TYPE');
+    expect(err.message).not.toContain('Received');
+  });
+});

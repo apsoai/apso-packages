@@ -1,5 +1,5 @@
 import { createHmac } from 'crypto';
-import { assertKey, assertKeyVersion } from './validation';
+import { assertKey, assertKeyVersion, assertString } from './validation';
 
 /**
  * Returns `b1:<keyVersion>:<hmac>`, where `<hmac>` is HMAC-SHA-256 of the
@@ -9,6 +9,7 @@ import { assertKey, assertKeyVersion } from './validation';
 export function blindIndex(value: string, indexKey: Buffer, keyVersion: number): string {
   assertKey(indexKey, 'index key');
   assertKeyVersion(keyVersion);
+  assertString(value, 'value');
   const hmac = createHmac('sha256', indexKey).update(value, 'utf8').digest('hex');
   return `b1:${keyVersion}:${hmac}`;
 }
