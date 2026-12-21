@@ -1,7 +1,5 @@
 /**
- * The @apso side. IMPORTANT: this file must be IDENTICAL to
- * controllers.nestjsx.ts except for the two import lines — that identity is asserted by
- * the harness (import-swap is the whole migration claim of #14).
+ * The @apso/crud controllers and service that the harness boots.
  */
 import { Controller } from '@nestjs/common';
 import { Injectable } from '@nestjs/common';
