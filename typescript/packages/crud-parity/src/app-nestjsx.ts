@@ -6,7 +6,7 @@ import { InjectRepository, TypeOrmModule } from '@nestjs/typeorm';
 import { Repository, DataSource } from 'typeorm';
 import { Crud, CrudAuth } from '@nestjsx/crud';
 import { TypeOrmCrudService } from '@nestjsx/crud-typeorm';
-import { ALL_ENTITIES, Author, Comment, Memo, Post, Review } from './entities';
+import { ALL_ENTITIES, Author, Comment, Listing, Memo, Post, Review } from './entities';
 import {
   AUTHOR_CRUD_QUERY,
   CACHED_POST_QUERY,
@@ -184,6 +184,30 @@ export class NxScopedMemoController {
   constructor(public service: NxMemoService) {}
 }
 
+@Injectable()
+export class NxListingService extends TypeOrmCrudService<Listing> {
+  constructor(@InjectRepository(Listing) repo: Repository<Listing>) {
+    super(repo);
+  }
+}
+
+@Crud({
+  model: { type: Listing },
+})
+@Controller('listings')
+export class NxListingController {
+  constructor(public service: NxListingService) {}
+}
+
+@Crud({
+  model: { type: Listing },
+})
+@CrudAuth(SCOPED_AUTH)
+@Controller('scoped-listings')
+export class NxScopedListingController {
+  constructor(public service: NxListingService) {}
+}
+
 export function buildNestjsxModule(dataSourceFactory: () => Promise<DataSource>) {
   @Module({
     imports: [
@@ -207,8 +231,10 @@ export function buildNestjsxModule(dataSourceFactory: () => Promise<DataSource>)
       NxShallowAuthorController,
       NxMemoController,
       NxScopedMemoController,
+      NxListingController,
+      NxScopedListingController,
     ],
-    providers: [NxPostService, NxCommentService, NxAuthorService, NxReviewService, NxMemoService, HeaderGuard],
+    providers: [NxPostService, NxCommentService, NxAuthorService, NxReviewService, NxMemoService, NxListingService, HeaderGuard],
   })
   class NestjsxAppModule {}
   return NestjsxAppModule;

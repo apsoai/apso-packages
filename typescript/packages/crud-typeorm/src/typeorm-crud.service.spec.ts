@@ -922,6 +922,54 @@ describe('TypeOrmCrudService', () => {
     });
   });
 
+  describe('array and range operators (#54)', () => {
+    const build = (operator: string, value: any) =>
+      (service as any).buildCondition('tags', operator, value, { n: 0 });
+
+    it('[54.1] builds $cs as @> with the literal bound as a parameter', () => {
+      expect(build('$cs', '{red,blue}')).toEqual({ clause: 'entity.tags @> :p0', params: { p0: '{red,blue}' } });
+    });
+
+    it('[54.2] builds $cd as <@', () => {
+      expect(build('$cd', '{red,blue}')).toEqual({ clause: 'entity.tags <@ :p0', params: { p0: '{red,blue}' } });
+    });
+
+    it('[54.3] builds $ov as &&', () => {
+      expect(build('$ov', '{blue,green}')).toEqual({ clause: 'entity.tags && :p0', params: { p0: '{blue,green}' } });
+    });
+
+    it('[54.4] accepts range and empty range literals', () => {
+      expect(build('$ov', '[8,13)')).toEqual({ clause: 'entity.tags && :p0', params: { p0: '[8,13)' } });
+      expect(build('$ov', 'empty')).toEqual({ clause: 'entity.tags && :p0', params: { p0: 'empty' } });
+    });
+
+    it('[54.5] wraps the negated operators in NOT (...)', () => {
+      expect(build('$ncs', '{red}')).toEqual({ clause: 'NOT (entity.tags @> :p0)', params: { p0: '{red}' } });
+      expect(build('$ncd', '{red}')).toEqual({ clause: 'NOT (entity.tags <@ :p0)', params: { p0: '{red}' } });
+      expect(build('$nov', '{red}')).toEqual({ clause: 'NOT (entity.tags && :p0)', params: { p0: '{red}' } });
+    });
+
+    it('[54.7] accepts a JS array from the s= form, an empty one included', () => {
+      expect(build('$cs', ['red'])).toEqual({ clause: 'entity.tags @> :p0', params: { p0: ['red'] } });
+      expect(build('$cd', [])).toEqual({ clause: 'entity.tags <@ :p0', params: { p0: [] } });
+    });
+
+    it('[54.8] rejects a value that is not an array or a literal with 400 naming the operator', () => {
+      expect(() => build('$cs', 'red')).toThrow('$cs expects an array');
+      expect(() => build('$ov', 5)).toThrow('$ov expects an array');
+      expect(() => build('$ncd', null)).toThrow('$ncd expects an array');
+      expect(() => build('$cs', { a: 1 })).toThrow('$cs expects an array');
+    });
+
+    it('[54.10] never puts the value into the clause text', () => {
+      const evil = '{"red\') OR 1=1; DROP TABLE listings; --"}';
+      const { clause, params } = build('$cs', evil);
+      expect(clause).toBe('entity.tags @> :p0');
+      expect(clause).not.toContain('DROP');
+      expect(params).toEqual({ p0: evil });
+    });
+  });
+
   // The read finds the row in every case below. What the DELETE statement
   // reports decides whether this request deleted it. The same behaviour runs
   // against a database in crud-parity/test/concurrent-delete.spec.ts.

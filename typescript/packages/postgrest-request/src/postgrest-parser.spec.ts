@@ -320,3 +320,73 @@ describe('gaps closed for the PostgREST-only switch (apsoai/cli "PostgREST query
     expect(parse({ name: 'eq."x"' }).filter).toEqual([{ field: 'name', operator: '$eq', value: '"x"' }]);
   });
 });
+
+describe('array and range operators cs, cd and ov (#54)', () => {
+  const parse = (q: any) => new PostgrestRequestParser().parse(q).parsed;
+
+  it('[54.1] maps cs to $cs and passes the array literal unchanged', () => {
+    expect(parse({ tags: 'cs.{red,blue}' }).filter).toEqual([{ field: 'tags', operator: '$cs', value: '{red,blue}' }]);
+  });
+
+  it('[54.2] maps cd to $cd', () => {
+    expect(parse({ tags: 'cd.{red,blue}' }).filter).toEqual([{ field: 'tags', operator: '$cd', value: '{red,blue}' }]);
+  });
+
+  it('[54.3] maps ov to $ov', () => {
+    expect(parse({ tags: 'ov.{blue,green}' }).filter).toEqual([{ field: 'tags', operator: '$ov', value: '{blue,green}' }]);
+  });
+
+  it('[54.4] accepts every range literal form and does not coerce it', () => {
+    for (const lit of ['[8,13)', '[1,10]', '(1,10]', '(1,10)']) {
+      expect(parse({ period: `ov.${lit}` }).filter).toEqual([{ field: 'period', operator: '$ov', value: lit }]);
+    }
+  });
+
+  it('[54.5] maps not.cs, not.cd and not.ov to the negated operators', () => {
+    expect(parse({ tags: 'not.cs.{red}' }).filter).toEqual([{ field: 'tags', operator: '$ncs', value: '{red}' }]);
+    expect(parse({ tags: 'not.cd.{red}' }).filter).toEqual([{ field: 'tags', operator: '$ncd', value: '{red}' }]);
+    expect(parse({ period: 'not.ov.[1,2)' }).filter).toEqual([{ field: 'period', operator: '$nov', value: '[1,2)' }]);
+  });
+
+  it('[54.6] splits or=() at top-level commas only, so an array literal stays whole', () => {
+    expect(parse({ or: '(tags.cs.{red,blue},id.eq.5)' }).search).toEqual({
+      $or: [{ tags: { $cs: '{red,blue}' } }, { id: { $eq: 5 } }],
+    });
+  });
+
+  it('[54.7] maps cs to the same $cs operator the nestjsx s= form uses', () => {
+    expect(parse({ tags: 'cs.{red}' }).search).toEqual({ tags: { $cs: '{red}' } });
+  });
+
+  it('[54.8] rejects a value that is not an array, range or empty literal and names the operator', () => {
+    expect(() => parse({ tags: 'cs.red' })).toThrow(/cs expects an array literal/);
+    expect(() => parse({ tags: 'cd.red,blue' })).toThrow(/cd expects an array literal/);
+    expect(() => parse({ tags: 'ov.' })).toThrow(/ov expects an array literal/);
+    expect(() => parse({ tags: 'not.cs.5' })).toThrow(/cs expects an array literal/);
+    expect(() => parse({ or: '(tags.cs.red,id.eq.5)' })).toThrow(/cs expects an array literal/);
+  });
+
+  it('[54.9] accepts the empty array literal', () => {
+    expect(parse({ tags: 'cd.{}' }).filter).toEqual([{ field: 'tags', operator: '$cd', value: '{}' }]);
+  });
+
+  it('[54.10] keeps SQL text inside the literal as the value', () => {
+    const lit = '{"red\') OR 1=1; DROP TABLE listings; --"}';
+    expect(parse({ tags: `cs.${lit}` }).filter).toEqual([{ field: 'tags', operator: '$cs', value: lit }]);
+  });
+
+  it('[54.11] keeps the auth filter ANDed with an ov condition', () => {
+    const parsed = new PostgrestRequestParser().parse({ tags: 'ov.{red}' }, {}, { filter: { authorId: 1 } }).parsed;
+    expect(parsed.search).toEqual({ $and: [{ authorId: 1 }, { tags: { $ov: '{red}' } }] });
+  });
+
+  it('[54.13] accepts the empty range literal', () => {
+    expect(parse({ period: 'ov.empty' }).filter).toEqual([{ field: 'period', operator: '$ov', value: 'empty' }]);
+  });
+
+  it('[54.14] takes a double-quoted range literal in a group without its quotes', () => {
+    expect(parse({ or: '(period.cs."[6,8)",id.eq.5)' }).search).toEqual({
+      $or: [{ period: { $cs: '[6,8)' } }, { id: { $eq: 5 } }],
+    });
+  });
+});

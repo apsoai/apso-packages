@@ -71,7 +71,13 @@ export type FilterOperator =
   | '$inL'       // in array (case insensitive)
   | '$notinL'    // not in array (case insensitive)
   | '$like'      // raw LIKE (caller supplies % wildcards; PostgREST like)
-  | '$ilike';    // raw case-insensitive LIKE (PostgREST ilike)
+  | '$ilike'     // raw case-insensitive LIKE (PostgREST ilike)
+  | '$cs'        // array or range contains (@>, PostgREST cs)
+  | '$cd'        // array or range is contained in (<@, PostgREST cd)
+  | '$ov'        // array or range overlaps (&&, PostgREST ov)
+  | '$ncs'       // NOT (@>), PostgREST not.cs
+  | '$ncd'       // NOT (<@), PostgREST not.cd
+  | '$nov';      // NOT (&&), PostgREST not.ov
 
 /**
  * The `parsed` shape of a request. nestjsx/crud-request names this

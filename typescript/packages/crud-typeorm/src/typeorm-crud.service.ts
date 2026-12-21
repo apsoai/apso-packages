@@ -1396,6 +1396,27 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
           clause: `LOWER(${col}) LIKE LOWER(${p})`,
           params: { [key]: value }
         };
+      case '$cs':
+      case '$cd':
+      case '$ov':
+      case '$ncs':
+      case '$ncd':
+      case '$nov': {
+        // Array and range operators (#54). The value is always a bound
+        // parameter; Postgres casts it to the column type.
+        const literal = typeof value === 'string' && /^(\{[\s\S]*\}|[[(][\s\S]*,[\s\S]*[\])]|empty)$/i.test(value.trim());
+        if (!Array.isArray(value) && !literal) {
+          throw new BadRequestException(
+            `${operator} expects an array, an array literal {a,b} or a range literal [a,b)`
+          );
+        }
+        const sqlOp = { $cs: '@>', $cd: '<@', $ov: '&&', $ncs: '@>', $ncd: '<@', $nov: '&&' }[operator as '$cs'];
+        const clause = `${col} ${sqlOp} ${p}`;
+        return {
+          clause: operator.startsWith('$n') ? `NOT (${clause})` : clause,
+          params: { [key]: typeof value === 'string' ? value.trim() : value }
+        };
+      }
       default:
         // nestjsx runtime behavior: unknown operators inside a search tree
         // fall through to equality on the value (query-string operators are

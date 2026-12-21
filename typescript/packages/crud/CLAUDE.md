@@ -26,6 +26,7 @@ All four packages must be published together. They share the same version.
 - Soft delete recovery (#105): `PATCH /:id/recover` exists only when `query.softDelete` is `true`. `recoverOne` finds the row with deleted rows included, inside the caller's auth filter, restores it and answers 200 with the row, or 404 when no row matches. A row that is not deleted is left as it is: its `@UpdateDateColumn` and `@VersionColumn` values do not change (#118). If the entity metadata read fails, `recoverOne` stops with that error and writes no row (#134). `deleteOne` still hard-deletes when `query.softDelete` is true, so a row reaches the recover route only when the service soft-deletes it.
 - Before/after hooks on all operations
 - 16 filter operators: $eq, $ne, $gt, $gte, $lt, $lte, $starts, $ends, $cont, $excl, $in, $notin, $isnull, $notnull, $between, plus case-insensitive variants ($eqL, $contL, etc.)
+- Array and range operators (#54): $cs (`@>`), $cd (`<@`) and $ov (`&&`), with the negations $ncs, $ncd and $nov (`NOT (...)`). PostgREST sends them as `cs.{a,b}`, `cd.{a,b}`, `ov.[1,5)` and `not.cs.{a}`. The nestjsx dialect reaches them only through `s=`, for example `s={"tags":{"$cs":["red"]}}`; the `filter=` operator list does not change. The value is an array, an array literal `{a,b}`, a range literal such as `[a,b)`, or `empty`. It is always a bound parameter. Any other value is a 400 that names the operator.
 - Field selection with dedup fix (nestjsx/crud issue #777)
 - Sorting (ORDER BY)
 - Joins (LEFT JOIN with field selection and conditions)

@@ -352,7 +352,7 @@ describe('unsupported PostgREST syntax is a 400 that names the feature, never a 
     ['negated group', '/pg-posts?not.and=(views.gte.5,views.lte.20)', 'Negated groups'],
     ['a value of the wrong type', '/pg-posts?views=eq.abc', 'Invalid filter value or operator for the column type'],
     ['an operator the column type lacks', '/pg-posts?published=like.*a*', 'Invalid filter value or operator for the column type'],
-    ['unknown operator', '/pg-posts?views=cs.{1,2}', "Unsupported PostgREST operator 'cs'"],
+    ['unknown operator', '/pg-posts?views=sl.(1,2)', "Unsupported PostgREST operator 'sl'"],
     ['unknown filter column', '/pg-posts?nope=eq.1', "Unknown column"],
     ['unknown order column', '/pg-posts?order=nope.desc', 'Unknown column'],
     ['JSON path in a filter', '/pg-posts?body->>color=eq.red', 'JSON paths (-> and ->>) are not supported'],
