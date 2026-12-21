@@ -45,8 +45,77 @@ class FieldEncryptionError extends Error {}
 ```
 
 - Data keys and index keys must be a `Buffer` of 32 bytes.
-- Every failure throws `FieldEncryptionError`. The messages are `data key must be 32 bytes`, `index key must be 32 bytes`, `key version must be a positive integer`, `unknown envelope format`, `malformed envelope` and `authentication failed`. A message never contains a plaintext, a key, a ciphertext or Node error text.
+- The crypto functions and the KMS providers throw only `FieldEncryptionError`. `TenantKeyService` also passes through errors from the `TenantKeyStore` unchanged. The messages are `data key must be 32 bytes`, `index key must be 32 bytes`, `key version must be a positive integer`, `unknown envelope format`, `malformed envelope` and `authentication failed`. A message never contains a plaintext, a key, a ciphertext or Node error text.
 - `isEncrypted` checks the format only. It does not decrypt and never throws.
+
+## Tenant key store
+
+`TenantKeyService` gives each tenant its own data key and index key. It makes a 32-byte key on the first use of a tenant, wraps it with the `KmsProvider` and stores only the wrapped key. It keeps unwrapped keys in an in-memory cache with a TTL, so repeated reads do not call the KMS.
+
+```ts
+import { TenantKeyService, encryptValue, blindIndex } from '@apso/field-encryption';
+import { TypeOrmTenantKeyStore, TENANT_KEY_ENTITIES } from '@apso/field-encryption/typeorm';
+
+const keys = new TenantKeyService({ kms, store: new TypeOrmTenantKeyStore(dataSource) });
+
+const { key, keyVersion } = await keys.getCurrentDataKey(tenantId);
+const envelope = encryptValue(ssn, key, keyVersion);
+
+const index = await keys.getCurrentIndexKey(tenantId);
+const ssnIndex = blindIndex(ssn, index.key, index.keyVersion);
+
+// An older envelope names its key version.
+const oldKey = await keys.getDataKey(tenantId, 1);
+```
+
+```ts
+class TenantKeyService {
+  constructor(options: { kms: KmsProvider; store: TenantKeyStore; cacheTtlMs?: number; now?: () => number });
+  getCurrentDataKey(tenantId: string): Promise<{ key: Buffer; keyVersion: number }>;
+  getCurrentIndexKey(tenantId: string): Promise<{ key: Buffer; keyVersion: number }>;
+  getDataKey(tenantId: string, keyVersion: number): Promise<Buffer>;
+  getIndexKey(tenantId: string, keyVersion: number): Promise<Buffer>;
+}
+
+interface TenantKeyStore {
+  findLatest(kind: 'data' | 'index', tenantId: string): Promise<TenantKeyRecord | undefined>;
+  findVersion(kind: 'data' | 'index', tenantId: string, keyVersion: number): Promise<TenantKeyRecord | undefined>;
+  insert(kind: 'data' | 'index', row: { tenantId: string; keyVersion: number; wrappedKey: string }): Promise<'inserted' | 'conflict'>;
+}
+```
+
+- The current key is the stored row with the highest key version for the tenant.
+- `InMemoryTenantKeyStore` is for tests and local development. `TypeOrmTenantKeyStore` is in `@apso/field-encryption/typeorm`, so the package root does not load `typeorm`.
+- When 2 processes make the first key of a tenant at the same time, the unique index rejects the second insert. The second process then reads and uses the key that the first process stored. The store must find a committed row on the next read.
+- Concurrent calls for the same key in one process share 1 KMS call.
+- Each caller gets its own copy of a key.
+- The service makes these errors: `tenant id must be a non-empty string`, `cache TTL must be a non-negative integer`, `key version must be a positive integer`, `key version not found`, `data key must be 32 bytes` and `index key must be 32 bytes`. These messages never contain a tenant id, a key or a wrapped key. The service never logs.
+
+### Cache rules
+
+- `cacheTtlMs` defaults to 300000 (5 minutes). `0` turns off the cache, so each read calls the KMS.
+- An entry expires when `now() >= expiresAt`. A read deletes an expired entry. There is no timer and no capacity limit.
+- A failed KMS call or a failed store call is never cached. The next call tries again.
+
+### Tables
+
+The consuming service owns the migration. The package ships the TypeORM entities, but no migration. Add `TENANT_KEY_ENTITIES` to `TypeOrmModule.forFeature` or to the `DataSource` entities, then write the migration in the service.
+
+> **Warning:** Do not expose these tables through a generated CRUD route. They hold the wrapped keys of every tenant.
+
+`organization_data_keys` and `organization_index_keys` have the same shape:
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `id` | `uuid` | Primary key, generated |
+| `tenant_id` | `text` | Not null |
+| `key_version` | `int` | Not null, 1 for the first key |
+| `wrapped_key` | `text` | Not null, the output of `KmsProvider.wrapKey` |
+| `created_at` | `timestamptz` | Not null, set on insert |
+
+- `organization_data_keys` has the unique index `UQ_organization_data_keys_tenant_version` on (`tenant_id`, `key_version`).
+- `organization_index_keys` has the unique index `UQ_organization_index_keys_tenant_version` on (`tenant_id`, `key_version`).
+- `TypeOrmTenantKeyStore` reads a Postgres unique violation (`23505`) on that index as a conflict. It rethrows every other error.
 
 ## LocalDevKmsProvider
 
@@ -60,3 +129,6 @@ class FieldEncryptionError extends Error {}
 
 - The envelope AAD binds only the format and the key version. It does not bind a tenant, a field or a row.
 - `KmsProvider` has no encryption context argument yet.
+- An expired key stays in process memory until the next read of that cache entry or until garbage collection.
+- The cache cannot erase copies of a key that callers keep.
+- `TenantKeyService` has no rotate method yet.

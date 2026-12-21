@@ -11,6 +11,24 @@
   "author": "Apso",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./typeorm": {
+      "types": "./dist/typeorm/index.d.ts",
+      "default": "./dist/typeorm/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "typesVersions": {
+    "*": {
+      "typeorm": [
+        "dist/typeorm/index.d.ts"
+      ]
+    }
+  },
   "files": [
     "dist"
   ],
@@ -19,6 +37,18 @@
     "clean": "rm -rf dist *.tsbuildinfo",
     "test": "jest",
     "lint": "tsc -p tsconfig.json --noEmit"
+  },
+  "peerDependencies": {
+    "typeorm": ">=0.3"
+  },
+  "peerDependenciesMeta": {
+    "typeorm": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "reflect-metadata": "^0.2.2",
+    "typeorm": "^0.3.20"
   },
   "keywords": [
     "apso",
