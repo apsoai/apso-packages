@@ -60,6 +60,8 @@ and pushed with the default token, so it never re-triggers the workflow.
   after that, set up the trusted publisher and let `auto-release.yml` ship every later version.
   The publish runs with an empty npm userconfig and blank `NODE_AUTH_TOKEN` so no token can
   shadow OIDC.
+  If a publish fails with `ENEEDAUTH`, the job prints an `::error::` line that names the
+  package and the Trusted Publisher setting to add for it.
 - **PyPI:** configure **Trusted Publishing** on the `apso-domain-events` project → GitHub
   publisher: owner `apsoai`, repo `apso-packages`, workflow `auto-release.yml`. (No secret.)
 - **Go:** nothing — public repo + tag.
