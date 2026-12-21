@@ -262,6 +262,8 @@ describe('one-row routes for a composite key', () => {
   });
 
   it('[154.5] reads a composite-key row at its two-segment route with a PostgREST select', async () => {
+    // Given rate limit b at WINDOW has hits 1 (the test above leaves it so; save makes this test stand alone).
+    await ds.getRepository(RateLimit).save({ bucket: 'b', windowStart: new Date(WINDOW), hits: 1 });
     // No X-Crud-Dialect header: the app accepts PostgREST only. A select always returns the key columns.
     const read = await http().get(`${row('b')}?select=hits`);
     expect([read.status, read.body]).toEqual([200, { bucket: 'b', windowStart: WINDOW, hits: 1 }]);

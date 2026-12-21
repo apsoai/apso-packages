@@ -247,7 +247,9 @@ beforeAll(async () => {
     .compile();
   candApp = candModule.createNestApplication();
   setAcceptedDialects(['postgrest']);
-  await candApp.init();
+  // Listen on 127.0.0.1, where supertest connects, so no other local process
+  // that holds the same port number can answer (seen as a stray 401).
+  await candApp.listen(0, '127.0.0.1');
 });
 
 afterAll(async () => {
