@@ -82,9 +82,10 @@ describe('optional KMS SDKs', () => {
 
   it('[101.9] loads the cloud SDKs only when a provider is constructed', () => {
     const pkg = JSON.parse(readFileSync(join(__dirname, '..', 'package.json'), 'utf8'));
-    expect(Object.keys(pkg.peerDependencies ?? {}).sort()).toEqual(['@aws-sdk/client-kms', '@google-cloud/kms']);
-    expect(Object.keys(pkg.peerDependenciesMeta ?? {}).sort()).toEqual(['@aws-sdk/client-kms', '@google-cloud/kms']);
-    for (const name of ['@aws-sdk/client-kms', '@google-cloud/kms']) {
+    const optionalPeers = ['@aws-sdk/client-kms', '@google-cloud/kms', 'typeorm'];
+    expect(Object.keys(pkg.peerDependencies ?? {}).sort()).toEqual(optionalPeers);
+    expect(Object.keys(pkg.peerDependenciesMeta ?? {}).sort()).toEqual(optionalPeers);
+    for (const name of optionalPeers) {
       expect(pkg.peerDependenciesMeta[name]).toEqual({ optional: true });
     }
     expect(pkg.dependencies).toBeUndefined();
