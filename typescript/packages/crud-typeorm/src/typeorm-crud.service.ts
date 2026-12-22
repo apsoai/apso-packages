@@ -130,7 +130,7 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
             ? await this.run(() => queryBuilder.getCount(), true)
             : undefined;
         req.range = { offset, rows: rows.length, total };
-        return this.applyFieldAliases(rows, req);
+        return this.applyFieldAliases(this.projectPostgrest(rows, req), req);
       } else if (req.query?.limit !== undefined || this.options.query?.limit) {
         const maxLimit = this.options.query?.maxLimit || 100;
         const actualLimit = Math.min(
@@ -260,6 +260,62 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
     });
   }
 
+  /** Remove columns used only for hydration after TypeORM has assembled relations. */
+  protected projectPostgrest(rows: T[], req: ParsedRequest): T[] {
+    if (!this.rootColumnNames()) return rows;
+    const options = this.queryOptions(req);
+    const fields = req.parsed.fields ?? [];
+    const persist = new Set(options.persist ?? []);
+    // An embed-only select has no scalar fields. The parser uses the same
+    // empty fields list for wildcard/default reads, so consult the original
+    // select's top level before allowing default root columns.
+    const rawSelect = (req.query as Record<string, unknown> | undefined)?.select;
+    let depth = 0;
+    let rootWildcard = false;
+    if (typeof rawSelect === 'string') {
+      for (const char of rawSelect) {
+        if (char === '(') depth++;
+        else if (char === ')') depth--;
+        else if (char === '*' && depth === 0) rootWildcard = true;
+      }
+    }
+    const embedOnly = !fields.length && typeof rawSelect === 'string' && rawSelect.trim() !== '' && !rootWildcard;
+    const rootKeys = this.getSelect(req.parsed, options)
+      .map(field => field.replace(/^entity\./, ''))
+      .filter(field => (!embedOnly || persist.has(field)) && (!fields.length || !this.rootPrimaryKeys().includes(field) || fields.includes(field) || persist.has(field)));
+    const allowed: Record<string, any> = options.join ?? {};
+    const joins = new Map((req.parsed.join ?? []).map(join => [join.field, join]));
+    for (const [path, cfg] of Object.entries(allowed)) {
+      if (cfg?.eager && !joins.has(path)) joins.set(path, { field: path });
+    }
+    const project = (row: any, path: string, keys: string[]): any => {
+      if (row === null || row === undefined) return row;
+      if (Array.isArray(row)) return row.map(value => project(value, path, keys));
+      const out = { ...row };
+      const children = [...joins.keys()].filter(child =>
+        (path ? child.startsWith(`${path}.`) : true) && child.split('.').length === (path ? path.split('.').length + 1 : 1));
+      this.keepPaths(out, keys, children.map(child => child.split('.').pop()!));
+      for (const child of children) {
+        const name = child.split('.').pop()!;
+        if (!(name in out)) continue;
+        const cfg = allowed[child];
+        if (!cfg) { delete out[name]; continue; }
+        let meta = this.repository.metadata;
+        for (const segment of child.split('.')) {
+          const relation = meta.relations.find(value => value.propertyName === segment);
+          if (!relation) continue;
+          meta = relation.inverseEntityMetadata;
+        }
+        const requested = joins.get(child)?.select;
+        let columns = requested !== undefined ? requested : meta.columns.filter(column => column.isSelect !== false).map(column => column.propertyPath);
+        if (cfg.allow?.length) columns = columns.filter(column => cfg.allow!.includes(column));
+        out[name] = project(out[name], child, columns);
+      }
+      return out;
+    };
+    return rows.map(row => project(row, '', rootKeys));
+  }
+
   async getOne(req: ParsedRequest): Promise<GetOneResponse<T>> {
     const queryBuilder = this.repository.createQueryBuilder('entity');
 
@@ -276,7 +332,7 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
       throw new NotFoundException(`${this.entityName()} not found`);
     }
 
-    return isPostgrest ? this.applyFieldAliases([entity], req)[0] : entity;
+    return isPostgrest ? this.applyFieldAliases(this.projectPostgrest([entity], req), req)[0] : entity;
   }
 
   async createOne(req: ParsedRequest, dto: DeepPartial<T>): Promise<CreateOneResponse<T>> {
@@ -720,7 +776,7 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
       }
       return recovered;
     });
-    return isPostgrest ? this.applyFieldAliases([entity], req)[0] : entity;
+    return isPostgrest ? this.applyFieldAliases(this.projectPostgrest([entity], req), req)[0] : entity;
   }
 
   /**
@@ -1135,7 +1191,7 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
         onParams = merged;
       }
 
-      if (select && select.length > 0) {
+      if (select !== undefined) {
         // Explicit column selection: plain join + selected columns (+ PK)
         if (required) queryBuilder.innerJoin(relation, alias, onClause, onParams);
         else queryBuilder.leftJoin(relation, alias, onClause, onParams);

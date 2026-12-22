@@ -158,7 +158,7 @@ describe('PostgrestRequestParser', () => {
       expect(r.query).toEqual({ limit: '2', offset: '1' });
     });
     it('omits pagination keys that were not sent (bare array, no skip)', () => {
-      expect(p.parse({ select: 'id' }).query).toEqual({});
+      expect(p.parse({ select: 'id' }).query).toEqual({ select: 'id' });
     });
   });
 
