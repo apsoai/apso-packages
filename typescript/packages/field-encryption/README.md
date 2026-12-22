@@ -129,6 +129,45 @@ The consuming service owns the migration. The package ships the TypeORM entities
 - `organization_index_keys` has the unique index `UQ_organization_index_keys_tenant_version` on (`tenant_id`, `key_version`).
 - `TypeOrmTenantKeyStore` reads a Postgres unique violation (`23505`) on that index as a conflict. It rethrows every other error.
 
+## NestJS and TypeORM
+
+Register the key entities on the service DataSource and apply their migrations.
+Import `FieldEncryptionModule.forRoot` with the manifest in the application module.
+
+```ts
+import type { FieldEncryptionManifest } from '@apso/field-encryption';
+import { FieldEncryptionModule } from '@apso/field-encryption/nestjs';
+
+const manifest = {
+  Contact: {
+    tenantColumn: 'organizationId',
+    fields: [{ field: 'email', blindIndex: true }],
+  },
+} satisfies FieldEncryptionManifest;
+
+const encryption = FieldEncryptionModule.forRoot({ manifest });
+```
+
+Use TypeORM entity and property names in the manifest.
+Use text columns without defaults for protected fields and their optional `<field>_bidx` properties.
+Set the tenant property to a nonempty string.
+Include the tenant property in a query that selects encrypted fields.
+
+Use `save` for updates and `save` or `insert` for new rows.
+Include the tenant property on each write.
+The subscriber rejects direct updates for configured entities.
+Use entity queries to read decrypted values.
+The subscriber returns legacy plaintext and null values as stored.
+If the service uses domain events, exclude protected fields from the event mapper output.
+
+Inject `FieldEncryptionSubscriber` and call `blindIndexFor(tenantId, entity, field, value)` to compute an exact-match filter.
+Filter by the tenant and the matching `<field>_bidx` property.
+
+The Nest module uses the default DataSource unless you supply `dataSourceToken`.
+The module creates the configured KMS provider and the TypeORM tenant key store.
+Supply `keys` to use a separate tenant key service.
+Reserve connections for key-store queries when application writes use the same pool.
+
 ## LocalDevKmsProvider
 
 > **Warning:** Use `LocalDevKmsProvider` only for local development and tests. It keeps the master key in an environment variable, so it gives no protection that a real KMS gives. It throws when `NODE_ENV` is `production`.
