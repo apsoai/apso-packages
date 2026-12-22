@@ -56,3 +56,33 @@ it('[162.2] fails when scan roots are missing or contain no source files', () =>
   expect(check(dir).status).toBe(1);
   expect(check(path.join(dir, 'missing')).status).toBe(1);
 });
+
+it('[171.1] accepts an external import-equals reference to a remaining module', () => {
+  const result = check(fixture('test/example.spec.ts', "import matrix = require('../src/postgrest-matrix');"));
+  expect(result.status).toBe(0);
+  expect(result.stderr).toBe('');
+});
+
+it('[171.2] rejects an external import-equals reference to the removed matrix', () => {
+  const result = check(fixture('test/example.spec.ts', "import matrix = require('../src/matrix');"));
+  expect(result.status).toBe(1);
+  expect(result.stderr.trim()).toBe('test/example.spec.ts: ../src/matrix');
+});
+
+it('[171.3] accepts an internal import-equals alias', () => {
+  const result = check(fixture('src/example.ts', 'namespace Local { export const value = 1; } import value = Local.value;'));
+  expect(result.status).toBe(0);
+  expect(result.stderr).toBe('');
+});
+
+it('[171.4] rejects the removed matrix reference ./matrix', () => {
+  const result = check(fixture('src/example.ts', "import matrix = require('./matrix');"));
+  expect(result.status).toBe(1);
+  expect(result.stderr.trim()).toBe('src/example.ts: ./matrix');
+});
+
+it('[171.5] rejects the removed matrix reference ../src/matrix.js', () => {
+  const result = check(fixture('test/example.spec.ts', "import matrix = require('../src/matrix.js');"));
+  expect(result.status).toBe(1);
+  expect(result.stderr.trim()).toBe('test/example.spec.ts: ../src/matrix.js');
+});
