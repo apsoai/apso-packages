@@ -31,9 +31,9 @@ describe('PostgrestRequestParser', () => {
       expect(() => p.parse({ select })).toThrow(feature);
       expect(() => p.parse({ select })).toThrow('not supported');
     });
-    it('refuses a filter or order on a relation that is not embedded', () => {
+    it('refuses a filter on a relation that is not embedded', () => {
       expect(() => p.parse({ 'posts.title': 'eq.x' })).toThrow("refers to 'posts', which is not embedded");
-      expect(() => p.parse({ order: 'author(name).desc' })).toThrow('not embedded');
+      expect(p.parse({ order: 'author(name).desc' }).parsed.join).toEqual([{ field: 'author', sortOnly: true }]);
       expect(() => p.parse({ select: '*,posts(*)', 'posts.title': 'eq.x', order: 'posts(title).desc' })).not.toThrow();
     });
     it('refuses embedded order/limit/offset and negated groups by name', () => {
@@ -196,7 +196,7 @@ describe('PostgrestRequestParser', () => {
       expect(parsed.join).toEqual([{ field: 'actors' }]);
     });
     it('strips the !inner hint from the relation name but marks it embedInner (#59)', () => {
-      const parsed = p.parse({ select: 'title,actors!inner(first_name)' }).parsed;
+      const parsed = p.parse({ select: 'title,actors!inner(first_name)', 'actors.first_name': 'eq.Jehanne' }).parsed;
       // The relation name is clean; the parent-level filter intent rides on
       // embedInner so the engine keeps the !inner predicate in WHERE.
       expect(parsed.join).toEqual([{ field: 'actors', select: ['first_name'], embedInner: true }]);
@@ -388,5 +388,27 @@ describe('array and range operators cs, cd and ov (#54)', () => {
     expect(parse({ or: '(period.cs."[6,8)",id.eq.5)' }).search).toEqual({
       $or: [{ period: { $cs: '[6,8)' } }, { id: { $eq: 5 } }],
     });
+  });
+});
+
+describe('inner embed filter requirements', () => {
+  const parser = new PostgrestRequestParser();
+  it.each([
+    { select: 'comments!inner(id)' },
+    { select: 'comments!inner(id)', id: 'eq.1' },
+    { select: 'comments!inner(id)', or: '(comments.likes.gt.5)' },
+    { select: 'author!inner(profile(id))', 'author.profile.id': 'eq.1' },
+    { select: 'author(profile!inner(id))', 'author.id': 'eq.1' },
+  ])('refuses an inner embed without its exact top-level filter %j', query => {
+    expect(() => parser.parse(query)).toThrow('requires a filter');
+  });
+  it.each(['not.eq.5', 'is.null'])('accepts supported filter %s', filter => {
+    expect(() => parser.parse({ select: 'comments!inner(id)', 'comments.id': filter })).not.toThrow();
+  });
+  it('accepts exact nested filters and synthesizes intermediate ordering joins', () => {
+    expect(() => parser.parse({ select: 'author(profile!inner(id))', 'author.profile.id': 'eq.1' })).not.toThrow();
+    expect(parser.parse({ order: 'author.profile(bio).desc' }).parsed.join).toEqual([
+      { field: 'author', sortOnly: true }, { field: 'author.profile', sortOnly: true },
+    ]);
   });
 });

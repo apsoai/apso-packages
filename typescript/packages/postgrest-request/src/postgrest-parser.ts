@@ -115,10 +115,21 @@ export class PostgrestRequestParser {
     // (which would drop parents like !inner). partitionEmbeddedFilters mutates
     // `join` in place, attaching each embedded filter to its relation's `on`
     // list, and returns the root-level filters. `!inner` is handled separately (#59).
+    for (const embed of join) {
+      if (embed.embedInner && !allConditions.some(c =>
+        c.field.slice(0, c.field.lastIndexOf('.')) === embed.field && c.field.includes('.'))) {
+        throw new RequestQueryException(`Inner embed '${embed.field}' requires a filter on that embed.`);
+      }
+    }
     const conditions = this.partitionEmbeddedFilters(allConditions, join);
     for (const s of sort) {
       const dot = s.field.lastIndexOf('.');
-      if (dot !== -1) this.requireEmbed(s.field.slice(0, dot), join, `order=${s.field.slice(0, dot)}(${s.field.slice(dot + 1)})`);
+      if (dot === -1) continue;
+      const segments = s.field.slice(0, dot).split('.');
+      for (let i = 1; i <= segments.length; i++) {
+        const path = segments.slice(0, i).join('.');
+        if (!join.some(j => j.field === path)) join.push({ field: path, sortOnly: true });
+      }
     }
 
     // ?or=(c1,c2)/?and=(c1,c2) logical groups (PostgREST combinators, #56). Each
@@ -282,7 +293,7 @@ export class PostgrestRequestParser {
   }
 
   /**
-   * A filter or order on `rel.col` only means something when `rel` is embedded
+   * A filter on `rel.col` requires `rel` to be embedded
    * in select (or always joined by the controller). Otherwise it is a 400 that
    * says so, never a SQL error.
    */

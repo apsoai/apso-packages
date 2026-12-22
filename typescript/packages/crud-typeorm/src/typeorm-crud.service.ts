@@ -1045,8 +1045,38 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
     (req.parsed.join || []).forEach(j => requested.set(j.field, j));
     if (allowed) {
       for (const [path, cfg] of Object.entries(allowed)) {
-        if (cfg && (cfg as any).eager && !requested.has(path)) {
-          requested.set(path, { field: path });
+        if (cfg && (cfg as any).eager && (!requested.has(path) || requested.get(path)?.sortOnly)) {
+          requested.set(path, { ...requested.get(path), field: path, sortOnly: false });
+        }
+      }
+    }
+
+    // Validate every ordering hop, including already selected/eager relations.
+    if (req.parsed.dialect === 'postgrest') {
+      for (const sort of req.parsed.sort || []) {
+        const segments = sort.field.split('.');
+        if (segments.length < 2) continue;
+        const column = segments.pop()!;
+        let metadata = this.repo.metadata;
+        for (let i = 0; i < segments.length; i++) {
+          const path = segments.slice(0, i + 1).join('.');
+          const cfg = allowed?.[path];
+          if (!cfg) throw new BadRequestException(`Relation '${path}' cannot be ordered here.`);
+          const relation = metadata.findRelationWithPropertyPath(segments[i]);
+          if (!relation) throw new BadRequestException(`Unknown relation '${path}'.`);
+          if (!relation.isManyToOne && !relation.isOneToOne) {
+            throw new BadRequestException(`Ordering through to-many relation '${path}' is unsupported.`);
+          }
+          metadata = relation.inverseEntityMetadata;
+          if (!requested.has(path)) requested.set(path, { field: path, sortOnly: true });
+          if (i === segments.length - 1) {
+            if (!metadata.columns.some(c => c.propertyName === column)) {
+              throw new BadRequestException(`Unknown column '${column}' in relation '${path}'.`);
+            }
+            if (cfg.allow?.length && !cfg.allow.includes(column)) {
+              throw new BadRequestException(`Column '${column}' cannot be ordered in relation '${path}'.`);
+            }
+          }
         }
       }
     }
@@ -1135,7 +1165,9 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
         onParams = merged;
       }
 
-      if (select && select.length > 0) {
+      if (join.sortOnly) {
+        queryBuilder.leftJoin(relation, alias, onClause, onParams);
+      } else if (select && select.length > 0) {
         // Explicit column selection: plain join + selected columns (+ PK)
         if (required) queryBuilder.innerJoin(relation, alias, onClause, onParams);
         else queryBuilder.leftJoin(relation, alias, onClause, onParams);
@@ -1198,7 +1230,23 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
 
     if (sort && sort.length > 0) {
       sort.forEach((sortCondition, index) => {
-        const field = this.resolveField(sortCondition.field, aliases);
+        let field = this.resolveField(sortCondition.field, aliases);
+        const dot = sortCondition.field.lastIndexOf('.');
+        const path = sortCondition.field.slice(0, dot);
+        if (req.parsed.dialect === 'postgrest' && dot !== -1 && aliases?.has(path)) {
+          // TypeORM's distinct-root pagination needs the order value in its
+          // subquery. A raw selection supplies it without hydrating a relation.
+          let metadata = this.repository.metadata;
+          for (const hop of path.split('.')) metadata = metadata.findRelationWithPropertyPath(hop)!.inverseEntityMetadata;
+          const column = metadata.columns.find(c => c.propertyName === sortCondition.field.slice(dot + 1))!;
+          const alias = aliases.get(path)!;
+          const orderAlias = `__apso_relation_order_${index}`;
+          queryBuilder.addSelect(
+            `${queryBuilder.escape(alias)}.${queryBuilder.escape(column.databaseName)}`,
+            orderAlias,
+          );
+          field = orderAlias;
+        }
         const order = sortCondition.order;
         const nulls = sortCondition.nulls; // PostgREST nulls placement
 
