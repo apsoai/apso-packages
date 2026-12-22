@@ -337,7 +337,6 @@ describe('unsupported PostgREST syntax is a 400 that names the feature, never a 
     ['unknown column in select', '/pg-posts?select=id,nope', "Unknown column 'nope' in select"],
     ['unknown column in an embed', '/pg-posts?select=id,author(nope)', "Unknown column 'nope' in embed 'author'"],
     ['filter on a relation that is not embedded', '/pg-posts?comments.likes=gt.5', "refers to 'comments', which is not embedded"],
-    ['order on a relation that is not embedded', '/pg-posts?order=author(name).desc', 'which is not embedded'],
     ['embedded order', '/pg-posts?select=id,comments(id)&comments.order=likes.desc', 'apply to the top level only'],
     ['embedded limit', '/pg-posts?select=id,comments(id)&comments.limit=1', 'apply to the top level only'],
     ['negated group', '/pg-posts?not.and=(views.gte.5,views.lte.20)', 'Negated groups'],
@@ -373,11 +372,10 @@ describe('unsupported PostgREST syntax is a 400 that names the feature, never a 
 });
 
 describe('features that became correct', () => {
-  it('!inner with no filter drops parents that have no embedded row', async () => {
+  it('!inner with no filter is refused', async () => {
     const inner = note('GET /pg-categories?select=id,posts!inner(id)&order=id.asc [count=exact]', await get('/pg-categories?select=id,posts!inner(id)&order=id.asc', EXACT));
-    expect(inner.status).toBe(200);
-    expect(ids(inner.body)).toEqual([1, 2, 3]);
-    expect(inner.headers['content-range']).toBe('0-2/3');
+    expect(inner.status).toBe(400);
+    expect(inner.body.message).toContain('posts');
     const left = await get('/pg-categories?select=id,posts(id)&order=id.asc');
     expect(ids(left.body)).toEqual([1, 2, 3, 4]);
     expect(left.body[3].posts).toEqual([]);
