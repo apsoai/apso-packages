@@ -6,3 +6,5 @@ export { LocalDevKmsProvider, LocalDevKmsProviderOptions } from './local-dev-kms
 export { AwsKmsProvider, AwsKmsProviderOptions } from './aws-kms-provider';
 export { GcpKmsProvider, GcpKmsProviderOptions } from './gcp-kms-provider';
 export { createKmsProvider, CreateKmsProviderOptions } from './kms-provider-factory';
+export { InMemoryTenantKeyStore, TenantKeyKind, TenantKeyRecord, TenantKeyStore } from './tenant-key-store';
+export { TenantKey, TenantKeyService, TenantKeyServiceOptions } from './tenant-key-service';

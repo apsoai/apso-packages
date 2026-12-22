@@ -4,11 +4,14 @@ module.exports = {
   testEnvironment: 'node',
   rootDir: 'src',
   testMatch: ['**/*.spec.ts', '**/*.test.ts'],
+  setupFiles: ['reflect-metadata'],
   transform: {
     '^.+\\.ts$': [
       'ts-jest',
       {
         tsconfig: {
+          experimentalDecorators: true,
+          emitDecoratorMetadata: true,
           types: ['node', 'jest'],
         },
       },

@@ -1,7 +1,7 @@
 {
   "name": "@apso/field-encryption",
   "version": "0.1.0",
-  "description": "Field-level encryption primitives: AES-256-GCM envelope, HMAC blind index and KMS providers for AWS KMS, GCP KMS and local development.",
+  "description": "Field-level encryption primitives: AES-256-GCM envelope, HMAC blind index and a KMS provider interface.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -11,6 +11,24 @@
   "author": "Apso",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./typeorm": {
+      "types": "./dist/typeorm/index.d.ts",
+      "default": "./dist/typeorm/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "typesVersions": {
+    "*": {
+      "typeorm": [
+        "dist/typeorm/index.d.ts"
+      ]
+    }
+  },
   "files": [
     "dist"
   ],
@@ -22,7 +40,8 @@
   },
   "peerDependencies": {
     "@aws-sdk/client-kms": "^3.0.0",
-    "@google-cloud/kms": "^4.0.0"
+    "@google-cloud/kms": "^4.0.0",
+    "typeorm": ">=0.3"
   },
   "peerDependenciesMeta": {
     "@aws-sdk/client-kms": {
@@ -30,7 +49,14 @@
     },
     "@google-cloud/kms": {
       "optional": true
+    },
+    "typeorm": {
+      "optional": true
     }
+  },
+  "devDependencies": {
+    "reflect-metadata": "^0.2.2",
+    "typeorm": "^0.3.20"
   },
   "keywords": [
     "apso",
