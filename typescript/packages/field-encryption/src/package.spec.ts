@@ -13,7 +13,7 @@ describe('package layout', () => {
     const pkg = readPackage();
     expect(pkg.name).toBe('@apso/field-encryption');
     expect(pkg.dependencies).toBeUndefined();
-    expect(Object.keys(pkg.peerDependencies ?? {}).sort()).toEqual(['@aws-sdk/client-kms', '@google-cloud/kms', 'typeorm']);
+    expect(Object.keys(pkg.peerDependencies ?? {}).sort()).toEqual(['@aws-sdk/client-kms', '@google-cloud/kms', '@nestjs/common', 'typeorm']);
     expect(pkg.optionalDependencies).toBeUndefined();
     // Peer dependencies are allowed only when they are optional.
     for (const peer of Object.keys(pkg.peerDependencies ?? {})) {
@@ -36,10 +36,14 @@ describe('package layout', () => {
       jest.doMock('typeorm', () => {
         throw new Error('typeorm cannot load');
       });
+      jest.doMock('@nestjs/common', () => {
+        throw new Error('nestjs cannot load');
+      });
       // eslint-disable-next-line @typescript-eslint/no-var-requires
       loaded = require('./index');
     });
     jest.dontMock('typeorm');
+    jest.dontMock('@nestjs/common');
     for (const name of ['TenantKeyService', 'InMemoryTenantKeyStore', 'encryptValue', 'decryptValue', 'blindIndex', 'FieldEncryptionError']) {
       expect(typeof loaded[name]).toBe('function');
     }
@@ -51,6 +55,8 @@ describe('package layout', () => {
     expect(JSON.stringify(pkg.exports['./typeorm'])).toContain('dist/typeorm/index.js');
     expect(JSON.stringify(pkg.exports['.'])).toContain('dist/index.js');
     expect(pkg.typesVersions?.['*']?.typeorm).toEqual(['dist/typeorm/index.d.ts']);
+    expect(pkg.exports?.['./nestjs']?.default).toBe('./dist/nestjs/index.js');
+    expect(pkg.typesVersions?.['*']?.nestjs).toEqual(['dist/nestjs/index.d.ts']);
 
     const readme = readFileSync(join(pkgDir, 'README.md'), 'utf8');
     for (const table of ['organization_data_keys', 'organization_index_keys']) {

@@ -6,3 +6,4 @@ export {
   INDEX_KEY_UNIQUE_INDEX,
 } from './organization-key.entities';
 export { TypeOrmTenantKeyStore } from './typeorm-tenant-key-store';
+export { FieldEncryptionSubscriber } from './field-encryption.subscriber';
