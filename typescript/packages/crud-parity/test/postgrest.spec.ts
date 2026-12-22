@@ -174,8 +174,9 @@ describe('access rules give fixed answers in PostgREST', () => {
 
 const get = (path: string, headers: Record<string, string> = {}) => request(app.getHttpServer()).get(path).set(headers);
 
-// Kept specs that boot an app (#154). parity.spec.ts and accepted-dialects.spec.ts
-// test the nestjsx dialect itself and are removed by #155 and #146.
+// Kept specs that boot an app (#154). parity.spec.ts tests the nestjsx dialect
+// itself and is removed by #155 and #146. The author scope checks are kept in
+// query-names.spec.ts (#163).
 const KEPT_SPECS = [
   'composite-key',
   'concurrent-delete',
