@@ -74,15 +74,35 @@ it('[170.3] retains filtered inner counts', async () => {
   expect(r.headers['content-range']).toBe('0-1/4');
   expect(r.body.every((p: any) => p.comments.length > 0)).toBe(true);
 });
-it.each([
-  ['170.4', '/excluded-authors?select=id&order=posts(title).asc', 'posts'],
-  ['170.5', '/posts?select=id&order=author(missingColumn).asc', 'missingColumn'],
-  ['170.6', '/metadata-posts?select=id&order=missingRelation(name).asc', 'missingRelation'],
-  ['170.7', '/limited-posts?select=id&order=author(email).asc', 'email'],
-  ['170.8', '/posts?select=id&order=comments(likes).asc', 'comments'],
-  ['170.9', '/posts?select=id,comments!inner(id)&id=eq.1', 'comments'],
-])('[%s] rejects invalid relation query %s', async (_id, url, name) => {
-  const r = await get(url); expect(r.status).toBe(400); expect(r.body.message).toContain(name);
+it('[170.4] rejects invalid relation query /excluded-authors?select=id&order=posts(title).asc', async () => {
+  const r = await get('/excluded-authors?select=id&order=posts(title).asc');
+  expect(r.status).toBe(400);
+  expect(r.body.message).toContain('posts');
+});
+it('[170.5] rejects invalid relation query /posts?select=id&order=author(missingColumn).asc', async () => {
+  const r = await get('/posts?select=id&order=author(missingColumn).asc');
+  expect(r.status).toBe(400);
+  expect(r.body.message).toContain('missingColumn');
+});
+it('[170.6] rejects invalid relation query /metadata-posts?select=id&order=missingRelation(name).asc', async () => {
+  const r = await get('/metadata-posts?select=id&order=missingRelation(name).asc');
+  expect(r.status).toBe(400);
+  expect(r.body.message).toContain('missingRelation');
+});
+it('[170.7] rejects invalid relation query /limited-posts?select=id&order=author(email).asc', async () => {
+  const r = await get('/limited-posts?select=id&order=author(email).asc');
+  expect(r.status).toBe(400);
+  expect(r.body.message).toContain('email');
+});
+it('[170.8] rejects invalid relation query /posts?select=id&order=comments(likes).asc', async () => {
+  const r = await get('/posts?select=id&order=comments(likes).asc');
+  expect(r.status).toBe(400);
+  expect(r.body.message).toContain('comments');
+});
+it('[170.9] rejects invalid relation query /posts?select=id,comments!inner(id)&id=eq.1', async () => {
+  const r = await get('/posts?select=id,comments!inner(id)&id=eq.1');
+  expect(r.status).toBe(400);
+  expect(r.body.message).toContain('comments');
 });
 it('[170.10] preserves a null to-one parent', async () => {
   const r = await get('/optional-author-posts?select=id&id=in.(1,7)&order=author(name).asc.nullslast,id.asc');
