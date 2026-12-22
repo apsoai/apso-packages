@@ -44,6 +44,8 @@ export interface JoinCondition {
   on?: FilterCondition[];
   /** PostgREST `rel!inner(...)`: parents with no matching embedded row are dropped. */
   embedInner?: boolean;
+  /** Join for ordering without including the relation in the response. */
+  sortOnly?: boolean;
 }
 
 export type FilterOperator =
