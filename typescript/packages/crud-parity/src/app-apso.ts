@@ -1,11 +1,6 @@
 /**
- * Candidate app: @apso/crud with identical entities and query config.
- *
- * Deliberately a line-for-line mirror of app-nestjsx.ts except the two crud
- * import lines and class name prefixes — the same import-swap contract
- * apso-build's parity-harness enforces mechanically. The #23 forwarding
- * workaround is gone: the reworked @apso/crud injects base routes like
- * nestjsx's factory does.
+ * @apso/crud app for PostgREST integration tests with seeded entities,
+ * route options, header authentication and author scoping.
  */
 import { Controller, Injectable, Module, UseGuards } from '@nestjs/common';
 import { InjectRepository, TypeOrmModule } from '@nestjs/typeorm';

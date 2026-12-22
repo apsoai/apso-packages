@@ -11,6 +11,7 @@
  * Writes postgrest-report.json for issue filing under #36.
  */
 import 'reflect-metadata';
+import { forbiddenImports } from './reference-checks';
 import * as fs from 'fs';
 import * as path from 'path';
 import { INestApplication } from '@nestjs/common';
@@ -174,9 +175,8 @@ describe('access rules give fixed answers in PostgREST', () => {
 
 const get = (path: string, headers: Record<string, string> = {}) => request(app.getHttpServer()).get(path).set(headers);
 
-// Kept specs that boot an app (#154). parity.spec.ts tests the nestjsx dialect
-// itself and is removed by #155 and #146. The author scope checks are kept in
-// query-names.spec.ts (#163).
+// Specs that boot the PostgREST app (#154).
+// The author scope checks are kept in query-names.spec.ts (#163).
 const KEPT_SPECS = [
   'composite-key',
   'concurrent-delete',
@@ -207,7 +207,7 @@ describe('the app accepts PostgREST only (#154)', () => {
     const importers = fs
       .readdirSync(testDir)
       .filter((f) => f.endsWith('.ts') && f !== 'parity.spec.ts')
-      .filter((f) => /from\s+['"]\.\.\/src\/app-nestjsx['"]/.test(fs.readFileSync(path.join(testDir, f), 'utf8')));
+      .filter((f) => forbiddenImports(f, fs.readFileSync(path.join(testDir, f), 'utf8')).length > 0);
     expect(importers).toEqual([]);
 
     for (const name of KEPT_SPECS) {

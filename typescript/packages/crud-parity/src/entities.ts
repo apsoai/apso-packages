@@ -140,9 +140,8 @@ export class Review {
   @Column()
   text: string;
 
-  // TypeORM-level eager. @nestjsx/crud uses QueryBuilder, which ignores
-  // entity eager flags; the candidate must reproduce that exact behavior,
-  // whatever it is — that is what the /reviews cases establish.
+  // TypeORM-level eager. QueryBuilder ignores entity eager flags.
+  // The /reviews cases assert the explicit query join behavior.
   @ManyToOne(() => Author, { eager: true })
   author: Relation<Author>;
 

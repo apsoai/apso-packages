@@ -6,12 +6,12 @@ Feature: Remove the obsolete crud-parity comparison runner and matrix
 
   @api @smoke @positive
   Scenario: [162.1] Pass the remaining suite after the comparison test is removed
-    Given the file "typescript/packages/crud-parity/src/app-nestjsx.ts"
+    Given the remaining crud-parity source and tests
     When the matrix import check scans the remaining crud-parity source and tests
     Then the check exits with status 0
     And "typescript/packages/crud-parity/test/parity.spec.ts" does not exist
     And "typescript/packages/crud-parity/src/matrix.ts" does not exist
-    And "typescript/packages/crud-parity/src/app-nestjsx.ts" exists
+    And "typescript/packages/crud-parity/src/app-nestjsx.ts" does not exist
 
   @api @critical @negative
   Scenario: [162.2] Reject an import of the removed matrix
