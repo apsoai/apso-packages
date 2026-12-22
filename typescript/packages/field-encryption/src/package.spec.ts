@@ -13,6 +13,7 @@ describe('package layout', () => {
     const pkg = readPackage();
     expect(pkg.name).toBe('@apso/field-encryption');
     expect(pkg.dependencies).toBeUndefined();
+    expect(Object.keys(pkg.peerDependencies ?? {}).sort()).toEqual(['@aws-sdk/client-kms', '@google-cloud/kms', 'typeorm']);
     expect(pkg.optionalDependencies).toBeUndefined();
     // Peer dependencies are allowed only when they are optional.
     for (const peer of Object.keys(pkg.peerDependencies ?? {})) {

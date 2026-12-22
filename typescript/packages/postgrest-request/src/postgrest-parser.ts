@@ -115,10 +115,21 @@ export class PostgrestRequestParser {
     // (which would drop parents like !inner). partitionEmbeddedFilters mutates
     // `join` in place, attaching each embedded filter to its relation's `on`
     // list, and returns the root-level filters. `!inner` is handled separately (#59).
+    for (const embed of join) {
+      if (embed.embedInner && !allConditions.some(c =>
+        c.field.slice(0, c.field.lastIndexOf('.')) === embed.field && c.field.includes('.'))) {
+        throw new RequestQueryException(`Inner embed '${embed.field}' requires a filter on that embed.`);
+      }
+    }
     const conditions = this.partitionEmbeddedFilters(allConditions, join);
     for (const s of sort) {
       const dot = s.field.lastIndexOf('.');
-      if (dot !== -1) this.requireEmbed(s.field.slice(0, dot), join, `order=${s.field.slice(0, dot)}(${s.field.slice(dot + 1)})`);
+      if (dot === -1) continue;
+      const segments = s.field.slice(0, dot).split('.');
+      for (let i = 1; i <= segments.length; i++) {
+        const path = segments.slice(0, i).join('.');
+        if (!join.some(j => j.field === path)) join.push({ field: path, sortOnly: true });
+      }
     }
 
     // ?or=(c1,c2)/?and=(c1,c2) logical groups (PostgREST combinators, #56). Each
@@ -163,6 +174,8 @@ export class PostgrestRequestParser {
     // `?limit=&offset=` query would paginate under nestjsx but not PostgREST.
     // PostgREST has no `page` param, so page is always derived from offset.
     const rawQuery: Record<string, any> = {};
+    // Preserve wildcard versus embed-only selection for response projection.
+    if (query.select !== undefined) rawQuery.select = query.select;
     if (query.limit !== undefined) rawQuery.limit = query.limit;
     if (query.offset !== undefined) rawQuery.offset = query.offset;
 
@@ -230,10 +243,10 @@ export class PostgrestRequestParser {
         if (!rel) throw new RequestQueryException(`Invalid embed in select: ${tok}`);
         const path = prefix ? `${prefix}.${rel}` : rel;
         const sub = this.parseSelectTree(inner, path);
-        // `rel(*)` / `rel()` → no explicit select → full leftJoinAndSelect,
-        // matching a nestjsx join with no column list.
-        const cond: JoinCondition =
-          sub.fields.length > 0 ? { field: path, select: sub.fields } : { field: path };
+        // Keep an empty scalar projection for embeds containing only embeds.
+        // Wildcard embeds retain the default readable-column selection.
+        const wildcard = this.splitTopLevel(inner).some(token => token.trim() === '*');
+        const cond: JoinCondition = wildcard ? { field: path } : { field: path, select: sub.fields };
         if (hint === 'inner') cond.embedInner = true;
         join.push(cond);
         join.push(...sub.join);
@@ -282,7 +295,7 @@ export class PostgrestRequestParser {
   }
 
   /**
-   * A filter or order on `rel.col` only means something when `rel` is embedded
+   * A filter on `rel.col` requires `rel` to be embedded
    * in select (or always joined by the controller). Otherwise it is a 400 that
    * says so, never a SQL error.
    */

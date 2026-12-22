@@ -39,9 +39,17 @@
     "lint": "tsc -p tsconfig.json --noEmit"
   },
   "peerDependencies": {
+    "@aws-sdk/client-kms": "^3.0.0",
+    "@google-cloud/kms": "^4.0.0",
     "typeorm": ">=0.3"
   },
   "peerDependenciesMeta": {
+    "@aws-sdk/client-kms": {
+      "optional": true
+    },
+    "@google-cloud/kms": {
+      "optional": true
+    },
     "typeorm": {
       "optional": true
     }

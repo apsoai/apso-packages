@@ -3,6 +3,7 @@ import { FieldEncryptionError } from './errors';
 import {
   assertKey,
   assertKeyVersion,
+  assertString,
   decodeBase64url,
   isKeyVersionText,
   IV_LENGTH,
@@ -44,6 +45,7 @@ function parseEnvelope(value: unknown): ParseResult {
 export function encryptValue(plaintext: string, dataKey: Buffer, keyVersion: number): string {
   assertKey(dataKey, 'data key');
   assertKeyVersion(keyVersion);
+  assertString(plaintext, 'plaintext');
   const header = `${FORMAT}:${keyVersion}`;
   const iv = randomBytes(IV_LENGTH);
   const cipher = createCipheriv(ALGORITHM, dataKey, iv, { authTagLength: TAG_LENGTH });

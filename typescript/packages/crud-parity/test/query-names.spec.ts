@@ -114,6 +114,24 @@ describe("a query may only name the entity's own columns: PostgREST syntax", () 
   });
 });
 
+describe('PostgREST author scope', () => {
+  it("[163.1] returns the signed-in author's rows with a PostgREST query", async () => {
+    const res = await http().get('/pg-scoped-posts?select=id&order=id.asc');
+    expect(res.status).toBe(200);
+    expect(ids(res.body)).toEqual([1, 4]);
+  });
+
+  it("[163.2] excludes another author's rows when the query requests them", async () => {
+    const other = await http().get('/pg-scoped-posts?select=id&authorId=eq.2&order=id.asc');
+    expect(other.status).toBe(200);
+    expect(other.body).toEqual([]);
+
+    const widened = await http().get('/pg-scoped-posts?select=id&or=(authorId.neq.1,authorId.eq.1)&order=id.asc');
+    expect(widened.status).toBe(200);
+    expect(ids(widened.body)).toEqual([1, 4]);
+  });
+});
+
 describe('a request for one row always acts on that row', () => {
   it('GET with a condition on another id answers 404', async () => {
     expect((await http().get('/posts/1?id=eq.2')).status).toBe(404);
