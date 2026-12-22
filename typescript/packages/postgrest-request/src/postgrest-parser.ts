@@ -174,6 +174,8 @@ export class PostgrestRequestParser {
     // `?limit=&offset=` query would paginate under nestjsx but not PostgREST.
     // PostgREST has no `page` param, so page is always derived from offset.
     const rawQuery: Record<string, any> = {};
+    // Preserve wildcard versus embed-only selection for response projection.
+    if (query.select !== undefined) rawQuery.select = query.select;
     if (query.limit !== undefined) rawQuery.limit = query.limit;
     if (query.offset !== undefined) rawQuery.offset = query.offset;
 
@@ -241,10 +243,10 @@ export class PostgrestRequestParser {
         if (!rel) throw new RequestQueryException(`Invalid embed in select: ${tok}`);
         const path = prefix ? `${prefix}.${rel}` : rel;
         const sub = this.parseSelectTree(inner, path);
-        // `rel(*)` / `rel()` → no explicit select → full leftJoinAndSelect,
-        // matching a nestjsx join with no column list.
-        const cond: JoinCondition =
-          sub.fields.length > 0 ? { field: path, select: sub.fields } : { field: path };
+        // Keep an empty scalar projection for embeds containing only embeds.
+        // Wildcard embeds retain the default readable-column selection.
+        const wildcard = this.splitTopLevel(inner).some(token => token.trim() === '*');
+        const cond: JoinCondition = wildcard ? { field: path } : { field: path, select: sub.fields };
         if (hint === 'inner') cond.embedInner = true;
         join.push(cond);
         join.push(...sub.join);
