@@ -362,18 +362,17 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
   }
 
   /**
-   * Save the rows of a create. Under auth.persist, a body that names its own
-   * whole primary key may only add a row. save() updates the row a key names,
-   * and that row may belong to another caller, so the key is looked up first
-   * and an existing one answers 409. On Postgres the lookup and the save
+   * Save the rows of a create, which may only add rows, for every caller.
+   * save() updates the row a whole primary key names, so a key in the body is
+   * looked up first and an existing one answers 409 (apsoai/cli#417). On Postgres the lookup and the save
    * share one snapshot (REPEATABLE READ): a row another request commits in
    * between is not seen by save(), so its INSERT fails on the primary key
    * like any other duplicate.
    * ponytail: on another database the two run in a plain transaction, where
    * a create of the same key that commits in between is still written over.
    */
-  protected async saveNew(req: ParsedRequest, bodies: any[], entities: any): Promise<any> {
-    const keys = this.pins(req) ? bodies.map(body => this.chosenKey(body)).filter(Boolean) : [];
+  protected async saveNew(_req: ParsedRequest, bodies: any[], entities: any): Promise<any> {
+    const keys = bodies.map(body => this.chosenKey(body)).filter(Boolean);
     if (keys.length === 0) return this.repository.save(entities);
 
     const taken = () => new ConflictException(`A ${this.entityName()} with this key already exists`);
@@ -399,8 +398,9 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
   }
 
   /**
-   * True when this request's create may only add rows: auth.persist pins at
-   * least one field, or CrudAuth insertOnly said so for the caller.
+   * True when the caller of this create is limited: auth.persist pins at least
+   * one field, or CrudAuth insertOnly said so. Its body cannot set a key the
+   * database generates.
    */
   protected pins(req: ParsedRequest): boolean {
     if (req.parsed.authInsertOnly) return true;
@@ -416,7 +416,9 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
     if (!body || typeof body !== 'object') return undefined;
     const key: Record<string, unknown> = {};
     for (const pk of this.rootPrimaryKeys()) {
-      const value = body[pk];
+      // save() reads a relation object before the key column it fills.
+      const via = this.keyRelations().find(k => k.column === pk && body[k.relation] !== null && typeof body[k.relation] === 'object');
+      const value = (via && body[via.relation][via.referenced]) ?? body[pk];
       if (value === undefined || value === null) return undefined;
       if (typeof value === 'object' && !(value instanceof Date)) {
         throw new BadRequestException(`'${pk}' must be a single value`);
