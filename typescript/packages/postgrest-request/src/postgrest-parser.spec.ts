@@ -78,6 +78,16 @@ describe('PostgrestRequestParser', () => {
       expect(one({ active: 'eq.true' }).value).toBe(true);
       expect(one({ active: 'eq.false' }).value).toBe(false);
     });
+    it.each([
+      ['9007199254740993.123456789012345678', '9007199254740993.123456789012345678'],
+      ['9007199254740993', '9007199254740993'],
+      ['1e-400', '1e-400'],
+      ['1e400', '1e400'],
+      ['+0012.500', 12.5],
+      ['0.0000001', 1e-7],
+    ])('preserves the decimal value of %s', (literal, value) => {
+      expect(one({ price: `eq.${literal}` })).toEqual({ field: 'price', operator: '$eq', value });
+    });
   });
 
   describe('like / ilike convert * to %', () => {

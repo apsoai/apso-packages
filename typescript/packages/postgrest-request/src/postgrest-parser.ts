@@ -31,6 +31,21 @@ import {
 /** Reserved query keys that are NOT column filters. */
 const RESERVED = new Set(['select', 'order', 'limit', 'offset', 'and', 'or']);
 
+const DECIMAL_LITERAL = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
+
+/** Compare decimal text as PostgreSQL receives it in a bound parameter. */
+function decimalKey(value: string): string {
+  const [mantissa, exponent = '0'] = value.toLowerCase().split('e');
+  const [whole, fraction = ''] = mantissa.replace(/^[+-]/, '').split('.');
+  const digits = (whole + fraction).replace(/^0+/, '');
+  if (!digits) return '0';
+
+  const coefficient = digits.replace(/0+$/, '');
+  const power = Number(exponent) - fraction.length + digits.length - coefficient.length;
+  const sign = mantissa.startsWith('-') ? '-' : '';
+  return `${sign}${coefficient}e${power}`;
+}
+
 /**
  * PostgREST operator -> @apso FilterOperator. The core set (#49) plus the
  * array and range operators cs, cd and ov (#54). fts and the range operators
@@ -550,7 +565,12 @@ export class PostgrestRequestParser {
     const t = v.trim();
     if (t === 'null') return null;
     const n = Number(t);
-    if (t !== '' && !isNaN(n)) return n;
+    if (t !== '' && !isNaN(n)) {
+      if (DECIMAL_LITERAL.test(t) && (!Number.isFinite(n) || decimalKey(t) !== decimalKey(String(n)))) {
+        return t;
+      }
+      return n;
+    }
     if (t.toLowerCase() === 'true') return true;
     if (t.toLowerCase() === 'false') return false;
     return t;
