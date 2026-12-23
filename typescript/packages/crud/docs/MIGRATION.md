@@ -123,7 +123,11 @@ a request acts on the row the whole key names or answers 404.
 A create, single or bulk, that names an existing primary key answers 409 and
 leaves the row as it was, for every caller. A bulk create that repeats a key
 answers 409 too, and saves none of its rows. nestjsx updates the row instead.
-To change a row, send a PATCH or a PUT to its route.
+To change a row, send a PATCH or a PUT to its route. A client that used POST
+as an upsert, or that repeats a POST with its own id, now gets 409.
+
+This is about the row of the create itself. A nested related row that the body
+names by its key is still updated, if the relation has `cascade`.
 
 ### `@CrudAuth` insertOnly
 

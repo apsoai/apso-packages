@@ -371,6 +371,7 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
    * ponytail: on another database the two run in a plain transaction, where
    * a create of the same key that commits in between is still written over.
    */
+  // ponytail: only the row itself; a nested row with a key is still updated on a cascade relation.
   protected async saveNew(_req: ParsedRequest, bodies: any[], entities: any): Promise<any> {
     const keys = bodies.map(body => this.chosenKey(body)).filter(Boolean);
     if (keys.length === 0) return this.repository.save(entities);
