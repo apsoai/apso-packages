@@ -88,6 +88,15 @@ describe('PostgrestRequestParser', () => {
     it('ilike', () => {
       expect(one({ name: 'ilike.A*' })).toEqual({ field: 'name', operator: '$ilike', value: 'A%' });
     });
+    it.each([
+      ['not.like.Al*', '$nlike', 'Al%'],
+      ['not.ilike.ETA', '$nilike', 'ETA'],
+      ['not.ilike.ET*', '$nilike', 'ET%'],
+    ])('%s preserves the pattern and uses a raw negative operator', (filter, operator, value) => {
+      const { parsed } = p.parse({ name: filter });
+      expect(parsed.filter).toEqual([{ field: 'name', operator, value }]);
+      expect(parsed.search).toEqual({ name: { [operator]: value } });
+    });
   });
 
   describe('in', () => {

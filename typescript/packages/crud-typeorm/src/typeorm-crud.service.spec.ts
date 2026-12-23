@@ -879,12 +879,18 @@ describe('TypeOrmCrudService', () => {
       expect(build('$ilike', 'A%')).toEqual({ clause: 'LOWER(entity.field) LIKE LOWER(:p0)', params: { p0: 'A%' } });
     });
 
+    it('binds raw negative patterns without adding wildcards', () => {
+      expect(build('$nlike', 'Al%')).toEqual({ clause: 'entity.field NOT LIKE :p0', params: { p0: 'Al%' } });
+      expect(build('$nilike', 'ETA')).toEqual({ clause: 'LOWER(entity.field) NOT LIKE LOWER(:p0)', params: { p0: 'ETA' } });
+    });
+
     it('wraps LIKE values at build time', () => {
       expect(build('$starts', 'Jo')).toEqual({ clause: 'entity.field LIKE :p0', params: { p0: 'Jo%' } });
       expect(build('$ends', 'hn')).toEqual({ clause: 'entity.field LIKE :p0', params: { p0: '%hn' } });
       expect(build('$cont', 'oh')).toEqual({ clause: 'entity.field LIKE :p0', params: { p0: '%oh%' } });
       expect(build('$excl', 'oh')).toEqual({ clause: 'entity.field NOT LIKE :p0', params: { p0: '%oh%' } });
       expect(build('$contL', 'OH')).toEqual({ clause: 'LOWER(entity.field) LIKE :p0', params: { p0: '%oh%' } });
+      expect(build('$exclL', 'OH')).toEqual({ clause: 'LOWER(entity.field) NOT LIKE :p0', params: { p0: '%oh%' } });
     });
 
     it('binds arrays with the TypeORM spread syntax', () => {

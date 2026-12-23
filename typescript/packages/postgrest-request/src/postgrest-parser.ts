@@ -66,8 +66,8 @@ const NOT_MAP: Record<string, FilterOperator> = {
   eq: '$ne',
   neq: '$eq',
   in: '$notin',
-  like: '$excl',
-  ilike: '$exclL',
+  like: '$nlike',
+  ilike: '$nilike',
   // NOT (a > b) and a <= b agree on every row, NULLs included (both drop them).
   gt: '$lte',
   gte: '$lt',
