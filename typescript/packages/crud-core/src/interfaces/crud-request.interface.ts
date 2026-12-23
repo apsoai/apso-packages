@@ -74,6 +74,8 @@ export type FilterOperator =
   | '$notinL'    // not in array (case insensitive)
   | '$like'      // raw LIKE (caller supplies % wildcards; PostgREST like)
   | '$ilike'     // raw case-insensitive LIKE (PostgREST ilike)
+  | '$nlike'     // raw NOT LIKE (PostgREST not.like)
+  | '$nilike'    // raw case-insensitive NOT LIKE (PostgREST not.ilike)
   | '$cs'        // array or range contains (@>, PostgREST cs)
   | '$cd'        // array or range is contained in (<@, PostgREST cd)
   | '$ov'        // array or range overlaps (&&, PostgREST ov)

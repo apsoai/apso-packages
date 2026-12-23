@@ -1500,6 +1500,13 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
           clause: `LOWER(${col}) LIKE LOWER(${p})`,
           params: { [key]: value }
         };
+      case '$nlike':
+        return { clause: `${col} NOT LIKE ${p}`, params: { [key]: value } };
+      case '$nilike':
+        return {
+          clause: `LOWER(${col}) NOT LIKE LOWER(${p})`,
+          params: { [key]: value }
+        };
       case '$cs':
       case '$cd':
       case '$ov':

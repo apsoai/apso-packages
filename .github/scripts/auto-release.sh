@@ -22,12 +22,13 @@ PHASE="${1:?usage: auto-release.sh prepare|finalize}"
 # id | path | tag-prefix | type | registry name (npm / PyPI)
 # npm entries are ordered by dependency: crud-core before crud-request and
 # crud-typeorm, which come before crud (matters for a coherent first release).
+# Publish TypeORM operator support before the PostgREST parser uses it.
 PKGS=(
   "TS|typescript/packages/domain-events|ts-domain-events-v|npm|@apso/domain-events"
   "CRUDCORE|typescript/packages/crud-core|ts-crud-core-v|npm|@apso/crud-core"
   "CRUDREQ|typescript/packages/crud-request|ts-crud-request-v|npm|@apso/crud-request"
-  "PGREQ|typescript/packages/postgrest-request|ts-postgrest-request-v|npm|@apso/postgrest-request"
   "CRUDTORM|typescript/packages/crud-typeorm|ts-crud-typeorm-v|npm|@apso/crud-typeorm"
+  "PGREQ|typescript/packages/postgrest-request|ts-postgrest-request-v|npm|@apso/postgrest-request"
   "CRUD|typescript/packages/crud|ts-crud-v|npm|@apso/crud"
   "SDK|typescript/packages/sdk|ts-sdk-v|npm|@apso/sdk"
   "SCHEMATOOLS|typescript/packages/schema-tools|ts-schema-tools-v|npm|@apso/schema-tools"
@@ -36,7 +37,7 @@ PKGS=(
   "PY|python/packages/domain-events|py-domain-events-v|pypi|apso-domain-events"
   "GO|go/domainevents|go/domainevents/v|go|"
 )
-ALL_IDS="TS CRUDCORE CRUDREQ PGREQ CRUDTORM CRUD SDK SCHEMATOOLS MCP LOGGING PY GO"
+ALL_IDS="TS CRUDCORE CRUDREQ CRUDTORM PGREQ CRUD SDK SCHEMATOOLS MCP LOGGING PY GO"
 
 bump_semver() { # <x.y.z> <major|minor|patch>
   local IFS=.; read -r MA MI PA <<<"$1"
