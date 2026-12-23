@@ -741,4 +741,13 @@ export const rules: Rule[] = [
       });
     }
   }),
+
+  rule("APPEND_ONLY_SOFT_DELETE", "warning", (schema, report) => {
+    for (const entity of entitiesOf(schema)) {
+      if (entity.appendOnly !== true || !("softDelete" in entity) || entity.softDelete !== true) continue;
+      report(`Remove "softDelete": true from append-only entity "${entity.name}". Soft deletion changes existing rows.`, {
+        entity: entity.name,
+      });
+    }
+  }),
 ];
