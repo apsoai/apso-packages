@@ -754,6 +754,24 @@ describe("appendOnly entities", () => {
     expect(withRule(schema, "MISSING_TIMESTAMPS")).toEqual([]);
     expect(withRule(schema, "APPEND_ONLY_UPDATED_AT")).toEqual([]);
   });
+
+  test("[109.10] warns only when appendOnly and softDelete are both true", () => {
+    const schema = audit({ appendOnly: true, softDelete: true, updated_at: true });
+    schema.entities.push(
+      ...audit({ name: "MutableEvent", appendOnly: false, softDelete: true }).entities,
+      ...audit({ name: "AppendEvent", appendOnly: true, softDelete: false }).entities,
+      ...audit({ name: "StringFlag", appendOnly: true, softDelete: "true" }).entities
+    );
+    expect(withRule(schema, "APPEND_ONLY_SOFT_DELETE")).toEqual([
+      expect.objectContaining({
+        entity: "AuditEvent",
+        severity: "warning",
+        fixable: false,
+        message: expect.stringContaining('Remove "softDelete": true'),
+      }),
+    ]);
+    expect(withRule(schema, "APPEND_ONLY_UPDATED_AT").map((issue) => issue.entity)).toEqual(["AuditEvent"]);
+  });
 });
 
 describe("CHECK_UNKNOWN_COLUMN", () => {
