@@ -734,7 +734,13 @@ describe('TypeOrmCrudService', () => {
         const repo = {
           ...mockRepository,
           metadata: { name: 'Doc', primaryColumns: [{ propertyName: 'slug', isGenerated: false }], relations: [] },
-          manager: { transaction, connection: { options: { type: 'postgres' } } }
+          manager: {
+            transaction,
+            connection: {
+              options: { type: 'postgres' },
+              entityMetadatas: [{ foreignKeys: [{ name: 'FK_kind', referencedEntityMetadata: { name: 'Kind' } }] }]
+            }
+          }
         } as unknown as Repository<TestEntity>;
         service = new TypeOrmCrudService(repo, {});
         return { manager, transaction };
@@ -765,6 +771,28 @@ describe('TypeOrmCrudService', () => {
         });
         const err: any = await service.createOne(pinned(), { slug: 'plan', name: 'A' } as any).catch((e) => e);
         expect(err.getStatus()).toBe(409);
+      });
+
+      it('answers 422 and names the entity when a link names a row that does not exist', async () => {
+        const { transaction } = keyed(null);
+        const failsWith = async (error: object) => {
+          transaction.mockImplementationOnce(async () => {
+            throw Object.assign(new Error('insert or update on table "test" violates foreign key constraint'), { driverError: error });
+          });
+          return service.createOne(pinned(), { slug: 'plan', name: 'A' } as any).catch((e) => e) as any;
+        };
+
+        const known = await failsWith({ code: '23503', constraint: 'FK_kind' });
+        expect(known.getStatus()).toBe(422);
+        expect(known.getResponse()).toMatchObject({
+          code: 'PARENT_NOT_FOUND',
+          message: 'The Kind of this row does not exist. Create it first.',
+        });
+        const other = await failsWith({ code: '23503', constraint: 'by_hand' });
+        expect(other.getResponse().message).toBe('A row that this row links to does not exist. Create it first.');
+        // A row that a save removes is still in use: not a missing parent.
+        const inUse = await failsWith({ code: '23503', constraint: 'FK_kind', detail: 'Key (id)=(1) is still referenced from table "test".' });
+        expect(inUse.message).toContain('violates foreign key');
       });
 
       it('answers 409 for a bulk create that repeats a key, before any query', async () => {

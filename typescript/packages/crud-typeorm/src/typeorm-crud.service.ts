@@ -5,7 +5,7 @@
  * with enhanced features and bug fixes (including the duplicate field selection issue).
  */
 
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException, UnprocessableEntityException } from '@nestjs/common';
 import { Brackets, EntityManager, IsNull, Not, Repository, SelectQueryBuilder, EntityTarget, ObjectLiteral, WhereExpressionBuilder } from 'typeorm';
 import {
   CrudService,
@@ -344,7 +344,7 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
     // instant comes back shifted; @apso/crud echoes the correct UTC instant.
     // We do NOT replicate that timezone bug (Matt's decision, 2026-07-29) —
     // the parity corpus marks #44 as an accepted divergence, not a mismatch.
-    const saved = await this.saveNew(req, [body], entity);
+    const saved = await this.withParents(this.saveNew(req, [body], entity));
     return this.routeOptions(req, 'createOneBase').returnShallow ? saved : this.shapeResponse(req, saved);
   }
 
@@ -358,7 +358,7 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
     const entities = this.repository.create(bulk);
     // Echo the saved entities as-given (same as createOne — #44 timestamp
     // divergence from nestjsx is intended, not replicated).
-    return await this.saveNew(req, bulk, entities) as T[];
+    return await this.withParents(this.saveNew(req, bulk, entities)) as T[];
   }
 
   /**
@@ -395,6 +395,31 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
       // Another request created the key between the lookup and the INSERT.
       if ((e?.code ?? e?.driverError?.code) === '23505') throw taken();
       throw e;
+    }
+  }
+
+  /**
+   * The result of a write. A link to a row that does not exist (SQLSTATE
+   * 23503) answers 422 with its own code and the entity's name, in place of
+   * the database's text.
+   */
+  protected async withParents<R>(write: Promise<R>): Promise<R> {
+    try {
+      return await write;
+    } catch (e: any) {
+      const cause = e?.driverError ?? e;
+      // The same SQLSTATE says that a row a save removes is still in use.
+      if (cause?.code !== '23503' || /still referenced/.test(cause.detail ?? '')) throw e;
+      const parent = this.repository.manager.connection.entityMetadatas
+        .flatMap(entity => entity.foreignKeys)
+        .find(key => key.name === cause.constraint)?.referencedEntityMetadata.name;
+      const row = parent ? `The ${parent} of this row` : 'A row that this row links to';
+      throw new UnprocessableEntityException({
+        statusCode: 422,
+        message: `${row} does not exist. Create it first.`,
+        error: 'Unprocessable Entity',
+        code: 'PARENT_NOT_FOUND',
+      });
     }
   }
 
@@ -439,7 +464,7 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
     // ponytail: the lock needs a database session per request. On pglite
     // every request shares one session, so two overlapping requests can
     // still both pass there.
-    return this.repository.manager.transaction(async manager => {
+    return this.withParents(this.repository.manager.transaction(async manager => {
       const queryBuilder = manager
         .createQueryBuilder<T>(this.repository.target, 'entity')
         .setLock('pessimistic_write');
@@ -462,7 +487,7 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
       const body = this.stripPrimaryKeys(this.withAuthPersist(req, merged));
       const saved = await manager.save(this.repository.target, { ...entity, ...body } as any);
       return returnShallow ? saved : this.shapeResponse(req, saved);
-    });
+    }));
   }
 
   async replaceOne(req: ParsedRequest, dto: T): Promise<ReplaceOneResponse<T>> {
@@ -485,9 +510,9 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
     const body = this.stripPrimaryKeys(this.withAuthPersist(req, merged));
     // Echo the saved entity; the #44 timestamp divergence is intended (see
     // createOne — we keep the correct UTC instant, not nestjsx's shift).
-    const saved = await this.repository.save(
+    const saved = await this.withParents(this.repository.save(
       { ...body, ...this.primaryKeyValues(entity) } as any
-    );
+    ));
     return returnShallow ? saved : this.shapeResponse(req, saved);
   }
 
