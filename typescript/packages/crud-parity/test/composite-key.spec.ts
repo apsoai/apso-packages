@@ -142,6 +142,13 @@ class DocByParentController {
   constructor(public service: DocService) {}
 }
 
+/** No CrudAuth at all: what a service caller (API key) or an unscoped entity gets. */
+@Crud({ model: { type: Doc }, params: { id: { field: 'slug', type: 'string', primary: true } } })
+@Controller('docs-open')
+class DocOpenController {
+  constructor(public service: DocService) {}
+}
+
 @Injectable()
 class NoteService extends TypeOrmCrudService<Note> {
   constructor(@InjectRepository(Note) repo: Repository<Note>) {
@@ -152,6 +159,12 @@ class NoteService extends TypeOrmCrudService<Note> {
 @CrudAuth(SCOPED)
 @Controller('notes')
 class NoteController {
+  constructor(public service: NoteService) {}
+}
+
+@Crud({ model: { type: Note } })
+@Controller('notes-open')
+class NoteOpenController {
   constructor(public service: NoteService) {}
 }
 
@@ -171,6 +184,18 @@ class TaggingService extends TypeOrmCrudService<Tagging> {
 @CrudAuth(SCOPED)
 @Controller('taggings')
 class TaggingController {
+  constructor(public service: TaggingService) {}
+}
+
+@Crud({
+  model: { type: Tagging },
+  params: {
+    slug: { field: 'slug', type: 'string', primary: true },
+    kindId: { field: 'kindId', type: 'string', primary: true },
+  },
+})
+@Controller('taggings-open')
+class TaggingOpenController {
   constructor(public service: TaggingService) {}
 }
 
@@ -212,7 +237,7 @@ beforeAll(async () => {
       TypeOrmModule.forRootAsync({ useFactory: () => ({}) as any, dataSourceFactory: async () => ds }),
       TypeOrmModule.forFeature(ENTITIES),
     ],
-    controllers: [RateLimitController, PageController, DocController, DocByParentController, NoteController, TaggingController, DraftController],
+    controllers: [RateLimitController, PageController, DocController, DocByParentController, DocOpenController, NoteController, NoteOpenController, TaggingController, TaggingOpenController, DraftController],
     providers: [RateLimitService, PageService, DocService, NoteService, TaggingService, DraftService],
   })
   class AppModule {}
@@ -429,5 +454,37 @@ describe('a create that names its own key, under auth persist', () => {
     expect(steps.every((i) => i >= 0)).toBe(true);
     expect(steps).toEqual(steps.slice().sort((a, b) => a - b));
     expect(queries.filter((q) => /^START TRANSACTION/i.test(q))).toHaveLength(1);
+  });
+});
+
+describe('a create by a caller with no scope (apsoai/cli#417)', () => {
+  it('answers 409 for a key that exists and leaves the row as it was', async () => {
+    expect((await http().post('/docs-open').send({ slug: 'open', workspaceId: 1, title: 'one' })).status).toBe(201);
+    expect((await http().post('/docs-open').send({ slug: 'open', workspaceId: 2, title: 'two' })).status).toBe(409);
+    expect(await ds.getRepository(Doc).findOneBy({ slug: 'open' })).toEqual({ slug: 'open', workspaceId: 1, title: 'one' });
+  });
+
+  it('refuses a bulk create with a key that exists or repeats, and saves none of its rows', async () => {
+    const before = await ds.getRepository(Doc).count();
+    for (const slugs of [['new-1', 'open'], ['new-1', 'new-1']]) {
+      const bulk = slugs.map((slug) => ({ slug, workspaceId: 2, title: 'bulk' }));
+      expect((await http().post('/docs-open/bulk').send({ bulk })).status).toBe(409);
+    }
+    expect(await ds.getRepository(Doc).count()).toBe(before);
+    expect(await ds.getRepository(Doc).findOneBy({ slug: 'open' })).toMatchObject({ title: 'one' });
+  });
+
+  it('does the same for a key the database generates', async () => {
+    const { body: one } = await http().post('/notes-open').send({ workspaceId: 1, text: 'one' });
+    expect((await http().post('/notes-open').send({ id: one.id, workspaceId: 1, text: 'two' })).status).toBe(409);
+    expect(await ds.getRepository(Note).findOneBy({ id: one.id })).toMatchObject({ text: 'one' });
+  });
+
+  it('finds the key a relation object names', async () => {
+    const kind = await ds.getRepository(Kind).save({ name: 'open' });
+    const body = { slug: 'rel', kind: { id: kind.id }, workspaceId: 1 };
+    expect((await http().post('/taggings-open').send({ ...body, note: 'one' })).status).toBe(201);
+    expect((await http().post('/taggings-open').send({ ...body, note: 'two' })).status).toBe(409);
+    expect(await ds.getRepository(Tagging).findOneBy({ slug: 'rel', kindId: kind.id })).toMatchObject({ note: 'one' });
   });
 });

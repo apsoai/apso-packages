@@ -858,8 +858,19 @@ describe('TypeOrmCrudService', () => {
     it('createOne keeps a body id when persist pins nothing', async () => {
       const req = pinned();
       req.parsed.authPersist = {};
+      // The key is looked up for every caller, so a create never replaces a row (apsoai/cli#417).
+      const manager = { findOne: jest.fn(async (): Promise<unknown> => null), save: jest.fn(async (_target: unknown, e: unknown) => e) };
+      (withRelation as any).manager = {
+        transaction: (...args: any[]) => args[args.length - 1](manager),
+        connection: { options: { type: 'postgres' } }
+      };
       const saved: any = await service.createOne(req, { id: 9, name: 'A' } as any);
       expect(saved).toEqual({ id: 9, name: 'A' });
+
+      manager.findOne.mockResolvedValue({ id: 9, name: 'B' });
+      const err: any = await service.createOne(req, { id: 9, name: 'A' } as any).catch((e) => e);
+      expect(err.getStatus()).toBe(409);
+      expect(manager.save).toHaveBeenCalledTimes(1);
     });
   });
 
