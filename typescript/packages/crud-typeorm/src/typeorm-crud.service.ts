@@ -371,31 +371,6 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
    * ponytail: on another database the two run in a plain transaction, where
    * a create of the same key that commits in between is still written over.
    */
-  /**
-   * The result of a write. A link to a row that does not exist (SQLSTATE
-   * 23503) answers 422 with its own code and the entity's name, in place of
-   * the database's text.
-   */
-  protected async withParents<R>(write: Promise<R>): Promise<R> {
-    try {
-      return await write;
-    } catch (e: any) {
-      const cause = e?.driverError ?? e;
-      // The same SQLSTATE says that a row a save removes is still in use.
-      if (cause?.code !== '23503' || /still referenced/.test(cause.detail ?? '')) throw e;
-      const parent = this.repository.manager.connection.entityMetadatas
-        .flatMap(entity => entity.foreignKeys)
-        .find(key => key.name === cause.constraint)?.referencedEntityMetadata.name;
-      const row = parent ? `The ${parent} of this row` : 'A row that this row links to';
-      throw new UnprocessableEntityException({
-        statusCode: 422,
-        message: `${row} does not exist. Create it first.`,
-        error: 'Unprocessable Entity',
-        code: 'PARENT_NOT_FOUND',
-      });
-    }
-  }
-
   // ponytail: only the row itself; a nested row with a key is still updated on a cascade relation.
   protected async saveNew(_req: ParsedRequest, bodies: any[], entities: any): Promise<any> {
     const keys = bodies.map(body => this.chosenKey(body)).filter(Boolean);
@@ -420,6 +395,31 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
       // Another request created the key between the lookup and the INSERT.
       if ((e?.code ?? e?.driverError?.code) === '23505') throw taken();
       throw e;
+    }
+  }
+
+  /**
+   * The result of a write. A link to a row that does not exist (SQLSTATE
+   * 23503) answers 422 with its own code and the entity's name, in place of
+   * the database's text.
+   */
+  protected async withParents<R>(write: Promise<R>): Promise<R> {
+    try {
+      return await write;
+    } catch (e: any) {
+      const cause = e?.driverError ?? e;
+      // The same SQLSTATE says that a row a save removes is still in use.
+      if (cause?.code !== '23503' || /still referenced/.test(cause.detail ?? '')) throw e;
+      const parent = this.repository.manager.connection.entityMetadatas
+        .flatMap(entity => entity.foreignKeys)
+        .find(key => key.name === cause.constraint)?.referencedEntityMetadata.name;
+      const row = parent ? `The ${parent} of this row` : 'A row that this row links to';
+      throw new UnprocessableEntityException({
+        statusCode: 422,
+        message: `${row} does not exist. Create it first.`,
+        error: 'Unprocessable Entity',
+        code: 'PARENT_NOT_FOUND',
+      });
     }
   }
 
