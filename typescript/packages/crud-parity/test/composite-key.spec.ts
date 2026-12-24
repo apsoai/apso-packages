@@ -487,4 +487,17 @@ describe('a create by a caller with no scope (apsoai/cli#417)', () => {
     expect((await http().post('/taggings-open').send({ ...body, note: 'two' })).status).toBe(409);
     expect(await ds.getRepository(Tagging).findOneBy({ slug: 'rel', kindId: kind.id })).toMatchObject({ note: 'one' });
   });
+
+  it('answers 422 and names the entity when a link names a row that does not exist', async () => {
+    const orphan = { slug: 'orphan', kindId: 999999, workspaceId: 1, note: 'x' };
+    for (const res of [
+      await http().post('/taggings-open').send(orphan),
+      await http().post('/taggings-open/bulk').send({ bulk: [orphan] }),
+    ])
+      expect([res.status, res.body]).toMatchObject([
+        422,
+        { code: 'PARENT_NOT_FOUND', message: 'The Kind of this row does not exist. Create it first.' },
+      ]);
+    expect(await ds.getRepository(Tagging).countBy({ slug: 'orphan' })).toBe(0);
+  });
 });

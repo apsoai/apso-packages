@@ -129,6 +129,12 @@ as an upsert, or that repeats a POST with its own id, now gets 409.
 This is about the row of the create itself. A nested related row that the body
 names by its key is still updated, if the relation has `cascade`.
 
+### A link to a row that does not exist
+
+A create or an update whose link names a row that does not exist answers 422:
+`{ "code": "PARENT_NOT_FOUND", "message": "The Author of this row does not exist. Create it first." }`.
+nestjsx lets the database error through.
+
 ### `@CrudAuth` insertOnly
 
 `insertOnly: (req) => boolean` marks a limited caller of an entity scoped some
