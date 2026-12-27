@@ -13,16 +13,17 @@ import {
 const FORMAT = 'v1';
 const ALGORITHM = 'aes-256-gcm';
 
-interface ParsedEnvelope {
+export interface ParsedEnvelope {
   header: string;
+  keyVersion: number;
   iv: Buffer;
   ciphertext: Buffer;
   tag: Buffer;
 }
 
-type ParseResult = { ok: true; envelope: ParsedEnvelope } | { ok: false; error: string };
+export type ParseResult = { ok: true; envelope: ParsedEnvelope } | { ok: false; error: string };
 
-function parseEnvelope(value: unknown): ParseResult {
+export function parseEnvelope(value: unknown): ParseResult {
   if (typeof value !== 'string') return { ok: false, error: 'unknown envelope format' };
   const parts = value.split(':');
   if (parts.length !== 5 || parts[0] !== FORMAT) {
@@ -34,7 +35,10 @@ function parseEnvelope(value: unknown): ParseResult {
   const ciphertext = decodeBase64url(ciphertextText);
   const tag = decodeBase64url(tagText, TAG_LENGTH);
   if (!iv || !ciphertext || !tag) return { ok: false, error: 'malformed envelope' };
-  return { ok: true, envelope: { header: `${format}:${version}`, iv, ciphertext, tag } };
+  return {
+    ok: true,
+    envelope: { header: `${format}:${version}`, keyVersion: Number(version), iv, ciphertext, tag },
+  };
 }
 
 /**

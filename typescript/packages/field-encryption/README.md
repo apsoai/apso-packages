@@ -97,6 +97,8 @@ class TenantKeyService {
   getCurrentIndexKey(tenantId: string): Promise<{ key: Buffer; keyVersion: number }>;
   getDataKey(tenantId: string, keyVersion: number): Promise<Buffer>;
   getIndexKey(tenantId: string, keyVersion: number): Promise<Buffer>;
+  findCurrentDataKeyVersion(tenantId: string): Promise<number | undefined>;
+  findCurrentIndexKeyVersion(tenantId: string): Promise<number | undefined>;
   getLookupIndexKeys(tenantId: string): Promise<{ key: Buffer; keyVersion: number }[]>;
   rotateTenantKey(tenantId: string): Promise<RotatedTenantKeys>;
 }
@@ -198,6 +200,53 @@ The Nest module uses the default DataSource unless you supply `dataSourceToken`.
 The module creates the configured KMS provider and the TypeORM tenant key store.
 Supply `keys` to use a separate tenant key service.
 Reserve connections for key-store queries when application writes use the same pool.
+
+## Backfill and verification
+
+Use `subscriber.backfillEntity(entity, { batchSize })` and `subscriber.verifyBackfill(entity)` to encrypt legacy plaintext rows and re-encrypt rows that use older key versions.
+
+```ts
+import type { BackfillEntityOptions, BackfillEntityResult } from '@apso/field-encryption/nestjs';
+
+const result: BackfillEntityResult = await subscriber.backfillEntity('Contact', { batchSize: 100 });
+// result: { scanned: number, updated: number, batches: number }
+
+const remaining: number = await subscriber.verifyBackfill('Contact');
+```
+
+Both `BackfillEntityOptions` and `BackfillEntityResult` are exported from `@apso/field-encryption/typeorm` and `@apso/field-encryption/nestjs`.
+
+### Behavior
+
+- `backfillEntity(entity, { batchSize })` scans raw rows in primary-key order using bounded keyset batches (`batchSize` must be a positive safe integer). It supports composite primary keys and mapped column names.
+- Both `backfillEntity` and `verifyBackfill` include soft-deleted rows (`.withDeleted()`).
+- Both methods read each tenant's current key versions directly from the store (`findCurrentDataKeyVersion` and `findCurrentIndexKeyVersion`) instead of the TTL cache. Rotations from other processes are visible immediately.
+- `backfillEntity` runs all KMS and cryptographic calls for a batch before opening one database transaction for that batch's updates. Earlier batches stay committed if a later batch fails or stops. Re-run `backfillEntity` after an interruption or key rotation to finish remaining rows.
+- Each `UPDATE` guards the primary key, raw tenant value, and previously read raw values (`IS NOT DISTINCT FROM`) so concurrent writes are not overwritten. A row whose concurrent write changed its value is skipped and not counted in `updated`.
+- If only `<field>_bidx` is missing, malformed, or on an older index key version, `backfillEntity` decrypts the current envelope, refreshes only `<field>_bidx`, and keeps the stored envelope unchanged.
+- `null` protected fields remain `null` and do not require keys.
+- Temporary key `Buffer` values are zeroed after each batch.
+- `backfillEntity` rejects an envelope whose tenant has no matching key version (`key version not found`), an envelope that fails authentication (`authentication failed`), or a malformed 5-part `v1:` string (`malformed envelope`). Error messages never include plaintext, ciphertext, blind indexes, keys, wrapped keys, tenant IDs, or raw Node crypto error text.
+- `backfillEntity` creates a version 1 index key for an encrypted row with no stored index key only after `decryptValue` authenticates the envelope.
+- `backfillEntity` leaves database errors from write transactions unchanged and rolls back that batch.
+
+### Verification scope
+
+- `verifyBackfill(entity)` is read-only. It scans in bounded batches (500 rows), never calls KMS, never creates keys, and never writes rows.
+- It counts each row at most once, even when multiple protected fields on that row need backfill.
+- `verifyBackfill(entity)` checks **format and key versions only**. A result of `0` does not prove cryptographic authenticity or blind-index accuracy for already-current rows.
+- A non-zero count means at least one row still holds legacy plaintext, a malformed 5-part `v1:` envelope, an envelope at a non-current key version (or without a stored data key), or a configured blind index that is `null`, malformed, or at a non-current key version.
+
+### Cutover steps before removing legacy plaintext storage
+
+1. Stop all writers that store legacy plaintext values.
+2. Pause key rotations for the target tenants.
+3. Wait past `cacheTtlMs` (or restart all writer instances) so every instance cache holds the current key version.
+4. Run `backfillEntity(entity, { batchSize })` for each configured entity until it finishes cleanly.
+5. Run `verifyBackfill(entity)` for every configured entity and confirm it returns `0`.
+6. Remove legacy plaintext storage only after every configured entity returns `0`, then resume key rotations.
+
+> **Note:** Remember the two-version blind index lookup window for `blindIndexesFor`. After two rotations (`v1 -> v2 -> v3`), untouched `v1` rows stop matching blind-index searches until `backfillEntity` updates them.
 
 ## LocalDevKmsProvider
 

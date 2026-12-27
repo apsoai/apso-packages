@@ -7,3 +7,4 @@ export {
 } from './organization-key.entities';
 export { TypeOrmTenantKeyStore } from './typeorm-tenant-key-store';
 export { FieldEncryptionSubscriber } from './field-encryption.subscriber';
+export type { BackfillEntityOptions, BackfillEntityResult } from './backfill';

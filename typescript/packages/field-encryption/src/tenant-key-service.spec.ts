@@ -1393,6 +1393,38 @@ describe('TenantKeyService', () => {
     expect(kms.unwrapCalls.filter((w) => w === dataV1Wrapped)).toHaveLength(1);
     expect((await service.getCurrentDataKey('tenantA')).keyVersion).toBe(2);
   });
+
+  it('finds current data and index key versions without calling KMS or creating keys', async () => {
+    const { kms, store, service } = setup({ cacheTtlMs: 60000 });
+    expect(await service.findCurrentDataKeyVersion('tenant-empty')).toBeUndefined();
+    expect(await service.findCurrentIndexKeyVersion('tenant-empty')).toBeUndefined();
+    expect(store.list('data', 'tenant-empty')).toHaveLength(0);
+    expect(store.list('index', 'tenant-empty')).toHaveLength(0);
+    expect(kms.wrapCalls).toBe(0);
+    expect(kms.unwrapCalls).toHaveLength(0);
+
+    await service.getCurrentDataKey('tenant-a');
+    await service.getCurrentIndexKey('tenant-a');
+    const wrapCallsBefore = kms.wrapCalls;
+
+    // A separate instance rotates tenant-a while service still holds cached version 1.
+    const other = new TenantKeyService({ kms, store, cacheTtlMs: 60000 });
+    await other.rotateTenantKey('tenant-a');
+    expect((await service.getCurrentDataKey('tenant-a')).keyVersion).toBe(1);
+
+    const wrapAfterRotate = kms.wrapCalls;
+    const unwrapAfterRotate = kms.unwrapCalls.length;
+    expect(await service.findCurrentDataKeyVersion('tenant-a')).toBe(2);
+    expect(await service.findCurrentIndexKeyVersion('tenant-a')).toBe(2);
+    expect(kms.wrapCalls).toBe(wrapAfterRotate);
+    expect(kms.unwrapCalls).toHaveLength(unwrapAfterRotate);
+    expect(wrapAfterRotate).toBeGreaterThan(wrapCallsBefore);
+
+    await expectReject(service.findCurrentDataKeyVersion(''), 'tenant id must be a non-empty string');
+    await expectReject(service.findCurrentDataKeyVersion(42 as unknown as string), 'tenant id must be a non-empty string');
+    await expectReject(service.findCurrentIndexKeyVersion(''), 'tenant id must be a non-empty string');
+    await expectReject(service.findCurrentIndexKeyVersion(null as unknown as string), 'tenant id must be a non-empty string');
+  });
 });
 
 describe('InMemoryTenantKeyStore', () => {

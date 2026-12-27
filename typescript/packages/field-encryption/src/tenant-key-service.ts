@@ -120,6 +120,22 @@ export class TenantKeyService {
     return this.getVersion('index', tenantId, keyVersion);
   }
 
+  /** Reads the latest stored data key version without the cache or KMS. */
+  findCurrentDataKeyVersion(tenantId: string): Promise<number | undefined> {
+    return this.findCurrentVersion('data', tenantId);
+  }
+
+  /** Reads the latest stored index key version without the cache or KMS. */
+  findCurrentIndexKeyVersion(tenantId: string): Promise<number | undefined> {
+    return this.findCurrentVersion('index', tenantId);
+  }
+
+  private async findCurrentVersion(kind: TenantKeyKind, tenantId: string): Promise<number | undefined> {
+    assertTenantId(tenantId);
+    const latest = await this.store.findLatest(kind, tenantId);
+    return latest?.keyVersion;
+  }
+
   async getLookupIndexKeys(tenantId: string): Promise<TenantKey[]> {
     assertTenantId(tenantId);
     const findPrevious = this.store.findPrevious;
