@@ -177,7 +177,60 @@ describe('PostgrestRequestParser', () => {
       expect(r.query).toEqual({ limit: '2', offset: '1' });
     });
     it('omits pagination keys that were not sent (bare array, no skip)', () => {
-      expect(p.parse({ select: 'id' }).query).toEqual({ select: 'id' });
+      expect(p.parse({ select: 'id' }).query).toEqual({});
+    });
+    it('[178.2] records explicit rootSelect intent without copying select onto req.query', () => {
+      const wildcard = p.parse({ select: '*' });
+      expect(wildcard.parsed.rootSelect).toBe('wildcard');
+      expect(wildcard.parsed.fields).toEqual([]);
+      expect(wildcard.query).not.toHaveProperty('select');
+
+      const wildcardWithEmbed = p.parse({ select: '*,author(name)' });
+      expect(wildcardWithEmbed.parsed.rootSelect).toBe('wildcard');
+      expect(wildcardWithEmbed.parsed.fields).toEqual([]);
+      expect(wildcardWithEmbed.parsed.join).toEqual([{ field: 'author', select: ['name'] }]);
+      expect(wildcardWithEmbed.query).not.toHaveProperty('select');
+
+      const embedOnly = p.parse({ select: 'author(name)' });
+      expect(embedOnly.parsed.rootSelect).toBe('none');
+      expect(embedOnly.parsed.fields).toEqual([]);
+      expect(embedOnly.parsed.join).toEqual([{ field: 'author', select: ['name'] }]);
+      expect(embedOnly.query).not.toHaveProperty('select');
+
+      const wildcardEmbedOnly = p.parse({ select: 'author(*)' });
+      expect(wildcardEmbedOnly.parsed.rootSelect).toBe('none');
+      expect(wildcardEmbedOnly.parsed.fields).toEqual([]);
+      expect(wildcardEmbedOnly.parsed.join).toEqual([{ field: 'author' }]);
+      expect(wildcardEmbedOnly.query).not.toHaveProperty('select');
+
+      const nestedEmbedOnly = p.parse({ select: 'posts(comments(text))' });
+      expect(nestedEmbedOnly.parsed.rootSelect).toBe('none');
+      expect(nestedEmbedOnly.parsed.fields).toEqual([]);
+      expect(nestedEmbedOnly.parsed.join).toEqual([
+        { field: 'posts', select: [] },
+        { field: 'posts.comments', select: ['text'] },
+      ]);
+      expect(nestedEmbedOnly.query).not.toHaveProperty('select');
+
+      const explicitField = p.parse({ select: 'title' });
+      expect(explicitField.parsed.rootSelect).toBeUndefined();
+      expect(explicitField.parsed.fields).toEqual(['title']);
+      expect(explicitField.query).not.toHaveProperty('select');
+
+      const emptyQuery = p.parse({});
+      expect(emptyQuery.parsed.rootSelect).toBeUndefined();
+      expect(emptyQuery.parsed.fields).toEqual([]);
+      expect(emptyQuery.query).not.toHaveProperty('select');
+
+      const whitespaceSelect = p.parse({ select: '   ' });
+      expect(whitespaceSelect.parsed.rootSelect).toBeUndefined();
+      expect(whitespaceSelect.parsed.fields).toEqual([]);
+      expect(whitespaceSelect.query).not.toHaveProperty('select');
+
+      const sortOnly = p.parse({ order: 'author(name).desc' });
+      expect(sortOnly.parsed.rootSelect).toBeUndefined();
+      expect(sortOnly.parsed.fields).toEqual([]);
+      expect(sortOnly.parsed.join).toEqual([{ field: 'author', sortOnly: true }]);
     });
   });
 

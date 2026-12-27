@@ -265,55 +265,101 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
     if (!this.rootColumnNames()) return rows;
     const options = this.queryOptions(req);
     const fields = req.parsed.fields ?? [];
-    const persist = new Set(options.persist ?? []);
-    // An embed-only select has no scalar fields. The parser uses the same
-    // empty fields list for wildcard/default reads, so consult the original
-    // select's top level before allowing default root columns.
-    const rawSelect = (req.query as Record<string, unknown> | undefined)?.select;
-    let depth = 0;
-    let rootWildcard = false;
-    if (typeof rawSelect === 'string') {
-      for (const char of rawSelect) {
-        if (char === '(') depth++;
-        else if (char === ')') depth--;
-        else if (char === '*' && depth === 0) rootWildcard = true;
-      }
-    }
-    const embedOnly = !fields.length && typeof rawSelect === 'string' && rawSelect.trim() !== '' && !rootWildcard;
-    const rootKeys = this.getSelect(req.parsed, options)
-      .map(field => field.replace(/^entity\./, ''))
-      .filter(field => (!embedOnly || persist.has(field)) && (!fields.length || !this.rootPrimaryKeys().includes(field) || fields.includes(field) || persist.has(field)));
+    const selectable = new Set(this.selectableColumns());
+    const persist = new Set((options.persist ?? []).filter(field => selectable.has(field)));
     const allowed: Record<string, any> = options.join ?? {};
-    const joins = new Map((req.parsed.join ?? []).map(join => [join.field, join]));
+    const requestedJoins = (req.parsed.join ?? []).filter(join => !join.sortOnly);
+    const joins = new Map(requestedJoins.map(join => [join.field, join]));
     for (const [path, cfg] of Object.entries(allowed)) {
       if (cfg?.eager && !joins.has(path)) joins.set(path, { field: path });
     }
-    const project = (row: any, path: string, keys: string[]): any => {
-      if (row === null || row === undefined) return row;
-      if (Array.isArray(row)) return row.map(value => project(value, path, keys));
-      const out = { ...row };
+    const hasExplicitEmbed = requestedJoins.length > 0;
+    const embedOnly = !fields.length && (
+      req.parsed.rootSelect === 'none' ||
+      (req.parsed.rootSelect === undefined && hasExplicitEmbed)
+    );
+    const explicitRoot = embedOnly || fields.length > 0;
+    const nonSelectableColumns = (meta: typeof this.repository.metadata) =>
+      meta.columns.filter(column => column.isSelect === false).map(column => column.propertyPath ?? column.propertyName);
+    const deletePath = (target: Record<string, any>, segments: string[]): boolean => {
+      const [head, ...rest] = segments;
+      if (!Object.prototype.hasOwnProperty.call(target, head)) return false;
+      if (rest.length === 0) {
+        delete target[head];
+        return true;
+      }
+      const next = ownValue(target, head);
+      if (!isRecord(next)) return false;
+      const deleted = deletePath(next, rest);
+      if (deleted && Object.keys(next).length === 0) delete target[head];
+      return deleted;
+    };
+    const deletePaths = (row: Record<string, any>, paths: string[]): void => {
+      for (const fieldPath of paths) {
+        const segments = fieldPath.split('.');
+        if (segments.some(segment => UNSAFE_SEGMENTS.has(segment))) continue;
+        deletePath(row, segments);
+      }
+    };
+    const keep = new Set([...this.rootPrimaryKeys(), ...persist]);
+    const restrictedRoot = [...new Set([...(options.exclude ?? []), ...nonSelectableColumns(this.repository.metadata)])]
+      .filter(path => !keep.has(path));
+    const rootKeys = explicitRoot
+      ? this.getSelect(req.parsed, options)
+        .map(field => field.replace(/^entity\./, ''))
+        .filter(field => (!embedOnly || persist.has(field)) && (!fields.length || !this.rootPrimaryKeys().includes(field) || fields.includes(field) || persist.has(field)))
+      : restrictedRoot;
+    const project = (
+      row: any,
+      path: string,
+      keys: string[],
+      explicit: boolean,
+      meta: typeof this.repository.metadata,
+    ): any => {
+      if (Array.isArray(row)) return row.map(value => project(value, path, keys, explicit, meta));
+      if (!isRecord(row)) return row;
       const children = [...joins.keys()].filter(child =>
         (path ? child.startsWith(`${path}.`) : true) && child.split('.').length === (path ? path.split('.').length + 1 : 1));
-      this.keepPaths(out, keys, children.map(child => child.split('.').pop()!));
+      const allowedChildNames = children
+        .filter(child => Boolean(allowed[child]))
+        .map(child => child.split('.').pop()!);
+      const out = explicit ? { ...row } : row;
+      if (explicit) {
+        this.keepPaths(out, keys, allowedChildNames);
+      } else {
+        deletePaths(out, keys);
+        const keptChildren = new Set(allowedChildNames);
+        for (const relation of meta.relations ?? []) {
+          if (!keptChildren.has(relation.propertyName) && Object.prototype.hasOwnProperty.call(out, relation.propertyName)) {
+            delete out[relation.propertyName];
+          }
+        }
+      }
       for (const child of children) {
         const name = child.split('.').pop()!;
-        if (!(name in out)) continue;
+        if (!Object.prototype.hasOwnProperty.call(out, name)) continue;
         const cfg = allowed[child];
         if (!cfg) { delete out[name]; continue; }
-        let meta = this.repository.metadata;
+        let childMeta = this.repository.metadata;
+        let resolved = true;
         for (const segment of child.split('.')) {
-          const relation = meta.relations.find(value => value.propertyName === segment);
-          if (!relation) continue;
-          meta = relation.inverseEntityMetadata;
+          const relation = childMeta.relations.find(value => value.propertyName === segment);
+          if (!relation) { resolved = false; break; }
+          childMeta = relation.inverseEntityMetadata;
         }
+        if (!resolved) { delete out[name]; continue; }
         const requested = joins.get(child)?.select;
-        let columns = requested !== undefined ? requested : meta.columns.filter(column => column.isSelect !== false).map(column => column.propertyPath);
-        if (cfg.allow?.length) columns = columns.filter(column => cfg.allow!.includes(column));
-        out[name] = project(out[name], child, columns);
+        const childExplicit = requested !== undefined || Boolean(cfg.allow?.length);
+        const childKeys = requested !== undefined
+          ? (cfg.allow?.length ? requested.filter((column: string) => cfg.allow!.includes(column)) : requested)
+          : cfg.allow?.length
+            ? [...cfg.allow]
+            : nonSelectableColumns(childMeta);
+        out[name] = project(out[name], child, childKeys, childExplicit, childMeta);
       }
       return out;
     };
-    return rows.map(row => project(row, '', rootKeys));
+    return rows.map(row => project(row, '', rootKeys, explicitRoot, this.repository.metadata));
   }
 
   async getOne(req: ParsedRequest): Promise<GetOneResponse<T>> {
