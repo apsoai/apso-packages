@@ -213,24 +213,7 @@ export class TenantKeyService {
     const cached = this.readKey(kind, tenantId, keyVersion);
     if (cached) return cached;
 
-    let byVersion = getNested(this.pendingKeys, kind, tenantId);
-    let pending = byVersion?.get(keyVersion);
-    if (!pending) {
-      pending = this.loadVersion(kind, tenantId, keyVersion);
-      if (!byVersion) {
-        byVersion = new Map();
-        setNested(this.pendingKeys, kind, tenantId, byVersion);
-      }
-      byVersion.set(keyVersion, pending);
-      const settled = pending;
-      const clear = () => {
-        const versions = getNested(this.pendingKeys, kind, tenantId);
-        if (versions?.get(keyVersion) !== settled) return;
-        versions.delete(keyVersion);
-        if (versions.size === 0) deleteNested(this.pendingKeys, kind, tenantId);
-      };
-      settled.then(clear, clear);
-    }
+    const pending = this.trackPendingKey(kind, tenantId, keyVersion, () => this.loadVersion(kind, tenantId, keyVersion));
     return Buffer.from(await pending);
   }
 
@@ -238,8 +221,8 @@ export class TenantKeyService {
     const epoch = this.epochOf(kind, tenantId);
     const latest = await this.store.findLatest(kind, tenantId);
     if (latest) {
-      const key = await this.unwrap(kind, latest.wrappedKey);
-      this.rememberLoadedCurrent(kind, tenantId, epoch, latest.keyVersion, key);
+      const { key, expiresAt } = await this.unwrapVersion(kind, tenantId, latest.keyVersion, latest.wrappedKey);
+      this.rememberLoadedCurrent(kind, tenantId, epoch, latest.keyVersion, key, expiresAt);
       return { key, keyVersion: latest.keyVersion };
     }
 
@@ -255,9 +238,56 @@ export class TenantKeyService {
     created.fill(0);
     const winner = await this.store.findVersion(kind, tenantId, FIRST_VERSION);
     if (!winner) throw new FieldEncryptionError('key version not found');
-    const key = await this.unwrap(kind, winner.wrappedKey);
-    this.rememberLoadedCurrent(kind, tenantId, epoch, FIRST_VERSION, key);
+    const { key, expiresAt } = await this.unwrapVersion(kind, tenantId, FIRST_VERSION, winner.wrappedKey);
+    this.rememberLoadedCurrent(kind, tenantId, epoch, FIRST_VERSION, key, expiresAt);
     return { key, keyVersion: FIRST_VERSION };
+  }
+
+  private trackPendingKey(
+    kind: TenantKeyKind,
+    tenantId: string,
+    keyVersion: number,
+    create: () => Promise<Buffer>,
+  ): Promise<Buffer> {
+    let byVersion = getNested(this.pendingKeys, kind, tenantId);
+    let pending = byVersion?.get(keyVersion);
+    if (!pending) {
+      pending = create();
+      if (!byVersion) {
+        byVersion = new Map();
+        setNested(this.pendingKeys, kind, tenantId, byVersion);
+      }
+      byVersion.set(keyVersion, pending);
+      const settled = pending;
+      const clear = () => {
+        const versions = getNested(this.pendingKeys, kind, tenantId);
+        if (versions?.get(keyVersion) !== settled) return;
+        versions.delete(keyVersion);
+        if (versions.size === 0) deleteNested(this.pendingKeys, kind, tenantId);
+      };
+      settled.then(clear, clear);
+    }
+    return pending;
+  }
+
+  private async unwrapVersion(
+    kind: TenantKeyKind,
+    tenantId: string,
+    keyVersion: number,
+    wrappedKey: string,
+  ): Promise<{ key: Buffer; expiresAt: number | null }> {
+    const cached = this.readKeyEntry(kind, tenantId, keyVersion);
+    if (cached) return cached;
+
+    const pending = this.trackPendingKey(kind, tenantId, keyVersion, async () => {
+      const key = await this.unwrap(kind, wrappedKey);
+      this.remember(kind, tenantId, keyVersion, key, false);
+      return key;
+    });
+    const key = Buffer.from(await pending);
+    // Keep the stored TTL from the cache write. Do not set a new expiry.
+    const expiresAt = this.readKeyEntry(kind, tenantId, keyVersion)?.expiresAt ?? null;
+    return { key, expiresAt };
   }
 
   private epochOf(kind: TenantKeyKind, tenantId: string): number {
@@ -290,19 +320,33 @@ export class TenantKeyService {
     epoch: number,
     keyVersion: number,
     key: Buffer,
+    existingExpiresAt?: number | null,
   ): void {
     const highest = getNested(this.currentVersion, kind, tenantId) ?? 0;
     if (keyVersion > highest) {
-      this.promoteCurrent(kind, tenantId, keyVersion, key);
+      this.promoteCurrent(kind, tenantId, keyVersion, key, existingExpiresAt);
       return;
     }
-    this.remember(kind, tenantId, keyVersion, key, keyVersion === highest && epoch === this.epochOf(kind, tenantId));
+    this.remember(
+      kind,
+      tenantId,
+      keyVersion,
+      key,
+      keyVersion === highest && epoch === this.epochOf(kind, tenantId),
+      existingExpiresAt,
+    );
   }
 
-  private promoteCurrent(kind: TenantKeyKind, tenantId: string, keyVersion: number, key: Buffer): void {
+  private promoteCurrent(
+    kind: TenantKeyKind,
+    tenantId: string,
+    keyVersion: number,
+    key: Buffer,
+    existingExpiresAt?: number | null,
+  ): void {
     setNested(this.currentEpoch, kind, tenantId, this.epochOf(kind, tenantId) + 1);
     deleteNested(this.pendingCurrent, kind, tenantId);
-    this.remember(kind, tenantId, keyVersion, key, true);
+    this.remember(kind, tenantId, keyVersion, key, true, existingExpiresAt);
   }
 
   private async loadVersion(kind: TenantKeyKind, tenantId: string, keyVersion: number): Promise<Buffer> {
@@ -320,12 +364,26 @@ export class TenantKeyService {
   }
 
   /** Stores a private copy of the key when the cache is on and records the highest current version seen. */
-  private remember(kind: TenantKeyKind, tenantId: string, keyVersion: number, key: Buffer, isCurrent: boolean): void {
+  private remember(
+    kind: TenantKeyKind,
+    tenantId: string,
+    keyVersion: number,
+    key: Buffer,
+    isCurrent: boolean,
+    existingExpiresAt?: number | null,
+  ): void {
     if (isCurrent) {
       const highest = getNested(this.currentVersion, kind, tenantId) ?? 0;
       if (keyVersion > highest) setNested(this.currentVersion, kind, tenantId, keyVersion);
     }
     if (this.cacheTtlMs === 0) return;
+    if (existingExpiresAt === null) return;
+    if (typeof existingExpiresAt === 'number') {
+      if (isCurrent && this.now() < existingExpiresAt) {
+        setNested(this.current, kind, tenantId, { keyVersion, expiresAt: existingExpiresAt });
+      }
+      return;
+    }
     const expiresAt = this.now() + this.cacheTtlMs;
     let byVersion = getNested(this.keys, kind, tenantId);
     if (!byVersion) {
@@ -347,8 +405,12 @@ export class TenantKeyService {
     return key ? { key, keyVersion: entry.keyVersion } : undefined;
   }
 
-  /** Returns a copy of a cached key, or undefined. Deletes an expired entry. */
-  private readKey(kind: TenantKeyKind, tenantId: string, keyVersion: number): Buffer | undefined {
+  /** Returns a copy of a cached key and its expiry, or undefined. Deletes an expired entry. */
+  private readKeyEntry(
+    kind: TenantKeyKind,
+    tenantId: string,
+    keyVersion: number,
+  ): { key: Buffer; expiresAt: number } | undefined {
     const byVersion = getNested(this.keys, kind, tenantId);
     const entry = byVersion?.get(keyVersion);
     if (!byVersion || !entry) return undefined;
@@ -358,6 +420,11 @@ export class TenantKeyService {
       if (byVersion.size === 0) deleteNested(this.keys, kind, tenantId);
       return undefined;
     }
-    return Buffer.from(entry.key);
+    return { key: Buffer.from(entry.key), expiresAt: entry.expiresAt };
+  }
+
+  /** Returns a copy of a cached key, or undefined. Deletes an expired entry. */
+  private readKey(kind: TenantKeyKind, tenantId: string, keyVersion: number): Buffer | undefined {
+    return this.readKeyEntry(kind, tenantId, keyVersion)?.key;
   }
 }
