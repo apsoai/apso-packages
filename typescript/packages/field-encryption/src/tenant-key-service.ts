@@ -120,6 +120,42 @@ export class TenantKeyService {
     return this.getVersion('index', tenantId, keyVersion);
   }
 
+  /** Reads the latest stored data key version without the cache or KMS. */
+  getLatestDataKeyVersion(tenantId: string): Promise<number | undefined> {
+    return this.getLatestVersion('data', tenantId);
+  }
+
+  /** Reads the latest stored index key version without the cache or KMS. */
+  getLatestIndexKeyVersion(tenantId: string): Promise<number | undefined> {
+    return this.getLatestVersion('index', tenantId);
+  }
+
+  /** Loads or creates the current data key directly from the store, bypassing the current-key cache. */
+  getFreshCurrentDataKey(tenantId: string): Promise<TenantKey> {
+    return this.getFreshCurrent('data', tenantId);
+  }
+
+  /** Loads or creates the current index key directly from the store, bypassing the current-key cache. */
+  getFreshCurrentIndexKey(tenantId: string): Promise<TenantKey> {
+    return this.getFreshCurrent('index', tenantId);
+  }
+
+  private async getLatestVersion(kind: TenantKeyKind, tenantId: string): Promise<number | undefined> {
+    assertTenantId(tenantId);
+    const latest = await this.store.findLatest(kind, tenantId);
+    return latest?.keyVersion;
+  }
+
+  private async getFreshCurrent(kind: TenantKeyKind, tenantId: string): Promise<TenantKey> {
+    assertTenantId(tenantId);
+    const result = await this.loadCurrent(kind, tenantId);
+    try {
+      return { key: Buffer.from(result.key), keyVersion: result.keyVersion };
+    } finally {
+      result.key.fill(0);
+    }
+  }
+
   async getLookupIndexKeys(tenantId: string): Promise<TenantKey[]> {
     assertTenantId(tenantId);
     const findPrevious = this.store.findPrevious;

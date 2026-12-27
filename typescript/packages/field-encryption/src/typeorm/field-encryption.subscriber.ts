@@ -15,18 +15,20 @@ import { FieldEncryptionError } from '../errors';
 import type { FieldEncryptionEntity, FieldEncryptionManifest } from '../manifest';
 import type { RotatedTenantKeys, TenantKeyService } from '../tenant-key-service';
 import { assertString } from '../validation';
+import {
+  BackfillOptions,
+  BackfillProtectedEntity,
+  BackfillProtectedField,
+  BackfillResult,
+  runBackfillEntity,
+  runVerifyBackfill,
+} from './backfill';
+
+export type { BackfillOptions, BackfillResult } from './backfill';
 
 type Column = EntityMetadata['columns'][number];
-
-interface ProtectedField {
-  column: Column;
-  index?: Column;
-}
-
-interface ProtectedEntity {
-  tenant: Column;
-  fields: ProtectedField[];
-}
+type ProtectedField = BackfillProtectedField;
+type ProtectedEntity = BackfillProtectedEntity;
 
 interface Change {
   column: Column;
@@ -81,6 +83,7 @@ function requireTenant(entity: ObjectLiteral, tenant: Column): string {
 export class FieldEncryptionSubscriber implements EntitySubscriberInterface<ObjectLiteral> {
   private readonly entities = new Map<EntityMetadata, ProtectedEntity>();
   private readonly namedEntities = new Map<string, ProtectedEntity>();
+  private readonly entityMetadata = new Map<string, EntityMetadata>();
   private readonly pending = new WeakMap<ObjectLiteral, PendingWrite>();
   private readonly transactions = new WeakMap<QueryRunner, Set<ObjectLiteral>>();
 
@@ -103,6 +106,7 @@ export class FieldEncryptionSubscriber implements EntitySubscriberInterface<Obje
       const entity = resolveEntity(metadata, config);
       this.entities.set(metadata, entity);
       this.namedEntities.set(name, entity);
+      this.entityMetadata.set(name, metadata);
     }
     dataSource.subscribers.push(this);
   }
@@ -126,6 +130,25 @@ export class FieldEncryptionSubscriber implements EntitySubscriberInterface<Obje
 
   rotateTenantKey(tenantId: string): Promise<RotatedTenantKeys> {
     return this.keys.rotateTenantKey(tenantId);
+  }
+
+  async backfillEntity(entity: string, options: BackfillOptions): Promise<BackfillResult> {
+    const target = this.resolveBackfillEntity(entity);
+    return runBackfillEntity(this.dataSource, target.metadata, target.config, this.keys, options);
+  }
+
+  async verifyBackfill(entity: string): Promise<number> {
+    const target = this.resolveBackfillEntity(entity);
+    return runVerifyBackfill(this.dataSource, target.metadata, target.config, this.keys);
+  }
+
+  private resolveBackfillEntity(entity: string): { metadata: EntityMetadata; config: ProtectedEntity } {
+    const config = this.namedEntities.get(entity);
+    const metadata = this.entityMetadata.get(entity);
+    if (!config || !metadata) {
+      throw new FieldEncryptionError('Unknown field encryption entity');
+    }
+    return { metadata, config };
   }
 
   private resolveBlindIndexField(entity: string, field: string): ProtectedField {
