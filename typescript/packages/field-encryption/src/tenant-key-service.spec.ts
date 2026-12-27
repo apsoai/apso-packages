@@ -3,7 +3,13 @@ import { decryptValue, encryptValue } from './envelope';
 import { FieldEncryptionError } from './errors';
 import { KmsProvider } from './kms-provider';
 import { LocalDevKmsProvider } from './local-dev-kms-provider';
-import { InMemoryTenantKeyStore, TenantKeyKind, TenantKeyRecord, TenantKeyStore } from './tenant-key-store';
+import {
+  InMemoryTenantKeyStore,
+  TenantKeyKind,
+  TenantKeyPairInsert,
+  TenantKeyRecord,
+  TenantKeyStore,
+} from './tenant-key-store';
 import { TenantKeyService, TenantKeyServiceOptions } from './tenant-key-service';
 
 function devEnv(): NodeJS.ProcessEnv {
@@ -16,14 +22,24 @@ class KmsSpy implements KmsProvider {
   wrapCalls = 0;
   unwrapCalls: string[] = [];
   private nextUnwrapError: Error | undefined;
+  private wrapRejections = new Map<number, Error>();
   unwrapOverride: ((wrappedKey: string, key: Buffer) => Buffer) | undefined;
 
   rejectNextUnwrap(err: Error): void {
     this.nextUnwrapError = err;
   }
 
+  rejectWrapCall(callNumber: number, err: Error): void {
+    this.wrapRejections.set(callNumber, err);
+  }
+
   async wrapKey(dataKey: Buffer): Promise<string> {
     this.wrapCalls += 1;
+    const err = this.wrapRejections.get(this.wrapCalls);
+    if (err) {
+      this.wrapRejections.delete(this.wrapCalls);
+      throw err;
+    }
     return this.inner.wrapKey(dataKey);
   }
 
@@ -280,6 +296,269 @@ describe('TenantKeyService', () => {
     expect(Buffer.isBuffer(index)).toBe(true);
     expect(index.length).toBe(32);
   });
+
+  it('[167.3] keeps another tenant on its current key version after rotation', async () => {
+    const { service, store } = setup({ cacheTtlMs: 60000 });
+    await service.getCurrentDataKey('tenant-a');
+    await service.getCurrentIndexKey('tenant-a');
+    const tenantBDataBefore = await service.getCurrentDataKey('tenant-b');
+    const tenantBIndexBefore = await service.getCurrentIndexKey('tenant-b');
+
+    const rotated = await service.rotateTenantKey('tenant-a');
+    expect(rotated).toEqual({ dataKeyVersion: 2, indexKeyVersion: 2 });
+
+    expect((await service.getCurrentDataKey('tenant-a')).keyVersion).toBe(2);
+    expect((await service.getCurrentIndexKey('tenant-a')).keyVersion).toBe(2);
+
+    const tenantBDataAfter = await service.getCurrentDataKey('tenant-b');
+    const tenantBIndexAfter = await service.getCurrentIndexKey('tenant-b');
+    expect(tenantBDataAfter.keyVersion).toBe(1);
+    expect(tenantBIndexAfter.keyVersion).toBe(1);
+    expect(tenantBDataAfter.key.equals(tenantBDataBefore.key)).toBe(true);
+    expect(tenantBIndexAfter.key.equals(tenantBIndexBefore.key)).toBe(true);
+    expect(store.list('data', 'tenant-b').map((r) => r.keyVersion)).toEqual([1]);
+    expect(store.list('index', 'tenant-b').map((r) => r.keyVersion)).toEqual([1]);
+  });
+
+  it('[167.5] rejects rotation when the KMS cannot wrap the new key', async () => {
+    const { kms, store, service } = setup({ cacheTtlMs: 60000 });
+    await service.getCurrentDataKey('tenant-a');
+    await service.getCurrentIndexKey('tenant-a');
+
+    // Fail wrapKey call 1 of the first rotation (data key).
+    kms.rejectWrapCall(kms.wrapCalls + 1, new FieldEncryptionError('wrap failed'));
+    await expectReject(service.rotateTenantKey('tenant-a'), 'wrap failed');
+    expect(store.list('data', 'tenant-a').map((r) => r.keyVersion)).toEqual([1]);
+    expect(store.list('index', 'tenant-a').map((r) => r.keyVersion)).toEqual([1]);
+    expect((await service.getCurrentDataKey('tenant-a')).keyVersion).toBe(1);
+    expect((await service.getCurrentIndexKey('tenant-a')).keyVersion).toBe(1);
+
+    // Fail wrapKey call 2 of the second rotation (index key).
+    kms.rejectWrapCall(kms.wrapCalls + 2, new FieldEncryptionError('wrap failed'));
+    await expectReject(service.rotateTenantKey('tenant-a'), 'wrap failed');
+    expect(store.list('data', 'tenant-a').map((r) => r.keyVersion)).toEqual([1]);
+    expect(store.list('index', 'tenant-a').map((r) => r.keyVersion)).toEqual([1]);
+    expect((await service.getCurrentDataKey('tenant-a')).keyVersion).toBe(1);
+    expect((await service.getCurrentIndexKey('tenant-a')).keyVersion).toBe(1);
+
+    // Retry without failure.
+    const rotated = await service.rotateTenantKey('tenant-a');
+    expect(rotated).toEqual({ dataKeyVersion: 2, indexKeyVersion: 2 });
+  });
+
+  it('[167.6] rejects an old key version requested through a different tenant', async () => {
+    const { kms, store, service } = setup({ cacheTtlMs: 60000 });
+    const tenantADataV1 = await seed(kms, store, 'data', 'tenant-a', 1);
+    await seed(kms, store, 'index', 'tenant-a', 1);
+    await seed(kms, store, 'data', 'tenant-a', 2);
+    await seed(kms, store, 'index', 'tenant-a', 2);
+    await seed(kms, store, 'data', 'tenant-b', 2);
+    await seed(kms, store, 'index', 'tenant-b', 2);
+    const tenantBWrapped = new Set([
+      ...store.list('data', 'tenant-b').map((r) => r.wrappedKey),
+      ...store.list('index', 'tenant-b').map((r) => r.wrappedKey),
+    ]);
+
+    expect((await service.getDataKey('tenant-a', 1)).equals(tenantADataV1)).toBe(true);
+    await service.getIndexKey('tenant-a', 1);
+
+    await expectReject(service.getDataKey('tenant-b', 1), 'key version not found');
+    await expectReject(service.getIndexKey('tenant-b', 1), 'key version not found');
+    expect(kms.unwrapCalls.filter((w) => tenantBWrapped.has(w))).toHaveLength(0);
+
+    await seed(kms, store, 'data', 'tenant-c', 1);
+    const envelope = encryptValue('secret value', tenantADataV1, 1);
+    const tenantCDataV1 = await service.getDataKey('tenant-c', 1);
+    const err = await caught(Promise.resolve().then(() => decryptValue(envelope, tenantCDataV1)));
+    expect(err).toBeInstanceOf(FieldEncryptionError);
+    expect(err.message).toContain('authentication failed');
+    expect(err.message).not.toContain('secret value');
+  });
+
+  it('[167.7] creates version 1 keys when rotating a tenant with no existing keys', async () => {
+    const { store, service } = setup();
+    const rotated = await service.rotateTenantKey('new-tenant');
+    expect(rotated).toEqual({ dataKeyVersion: 1, indexKeyVersion: 1 });
+    expect(store.list('data', 'new-tenant').map((r) => r.keyVersion)).toEqual([1]);
+    expect(store.list('index', 'new-tenant').map((r) => r.keyVersion)).toEqual([1]);
+    expect((await service.getCurrentDataKey('new-tenant')).keyVersion).toBe(1);
+    expect((await service.getCurrentIndexKey('new-tenant')).keyVersion).toBe(1);
+  });
+
+  it('[167.9] keeps version 2 consistent when two rotations conflict on the same tenant', async () => {
+    const { kms, store, service } = setup({ cacheTtlMs: 60000 });
+    await seed(kms, store, 'data', 'tenant-a', 1);
+    await seed(kms, store, 'index', 'tenant-a', 1);
+
+    let dataReads = 0;
+    let releaseBarrier!: () => void;
+    const barrier = new Promise<void>((resolve) => {
+      releaseBarrier = resolve;
+    });
+    const synchronizedStore: TenantKeyStore = {
+      findLatest: async (kind, tenantId) => {
+        const row = await store.findLatest(kind, tenantId);
+        if (tenantId === 'tenant-a' && kind === 'data') {
+          dataReads += 1;
+          if (dataReads === 2) releaseBarrier();
+          await barrier;
+        }
+        return row;
+      },
+      findVersion: (kind, tenantId, keyVersion) => store.findVersion(kind, tenantId, keyVersion),
+      insert: (kind, row) => store.insert(kind, row),
+      findPrevious: (kind, tenantId, beforeVersion) => store.findPrevious(kind, tenantId, beforeVersion),
+      insertPair: (pair: TenantKeyPairInsert) => store.insertPair(pair),
+    };
+    const racingService = new TenantKeyService({ kms, store: synchronizedStore, cacheTtlMs: 60000 });
+
+    const [first, second] = await Promise.all([
+      racingService.rotateTenantKey('tenant-a'),
+      racingService.rotateTenantKey('tenant-a'),
+    ]);
+    expect(first).toEqual({ dataKeyVersion: 2, indexKeyVersion: 2 });
+    expect(second).toEqual({ dataKeyVersion: 2, indexKeyVersion: 2 });
+    expect(store.list('data', 'tenant-a').map((r) => r.keyVersion).sort((a, b) => a - b)).toEqual([1, 2]);
+    expect(store.list('index', 'tenant-a').map((r) => r.keyVersion).sort((a, b) => a - b)).toEqual([1, 2]);
+
+    const storedDataV2 = await store.findVersion('data', 'tenant-a', 2);
+    const storedIndexV2 = await store.findVersion('index', 'tenant-a', 2);
+    const expectedDataV2 = await kms.inner.unwrapKey(storedDataV2!.wrappedKey);
+    const expectedIndexV2 = await kms.inner.unwrapKey(storedIndexV2!.wrappedKey);
+    expect((await racingService.getCurrentDataKey('tenant-a')).key.equals(expectedDataV2)).toBe(true);
+    expect((await racingService.getCurrentIndexKey('tenant-a')).key.equals(expectedIndexV2)).toBe(true);
+
+    // Incomplete conflict on version 1 caused by concurrent first-use index key insert.
+    let injected = false;
+    const incompleteConflictStore: TenantKeyStore = {
+      findLatest: (kind, tenantId) => store.findLatest(kind, tenantId),
+      findVersion: (kind, tenantId, keyVersion) => store.findVersion(kind, tenantId, keyVersion),
+      insert: (kind, row) => store.insert(kind, row),
+      findPrevious: (kind, tenantId, beforeVersion) => store.findPrevious(kind, tenantId, beforeVersion),
+      insertPair: async (pair) => {
+        if (!injected && pair.data.tenantId === 'tenant-d') {
+          injected = true;
+          await seed(kms, store, 'index', 'tenant-d', 1);
+        }
+        return store.insertPair(pair);
+      },
+    };
+    const retryService = new TenantKeyService({ kms, store: incompleteConflictStore, cacheTtlMs: 60000 });
+    const retried = await retryService.rotateTenantKey('tenant-d');
+    expect(retried).toEqual({ dataKeyVersion: 1, indexKeyVersion: 2 });
+
+    // Persistent incomplete conflict throws after the single retry.
+    const alwaysConflictStore: TenantKeyStore = {
+      findLatest: async () => undefined,
+      findVersion: async () => undefined,
+      insert: async () => 'conflict',
+      findPrevious: async () => undefined,
+      insertPair: async () => 'conflict',
+    };
+    const stuckService = new TenantKeyService({ kms, store: alwaysConflictStore });
+    await expectReject(stuckService.rotateTenantKey('tenant-e'), 'key rotation conflict');
+
+    // Original service can still read cleanly without affecting tenant-a.
+    expect((await service.getCurrentDataKey('tenant-a')).keyVersion).toBe(2);
+  });
+
+  it('[167.10] rejects rotation and lookup for an invalid tenant id', async () => {
+    const { service } = setup();
+    await expectReject(service.rotateTenantKey(''), 'tenant id must be a non-empty string');
+    await expectReject(service.rotateTenantKey(42 as unknown as string), 'tenant id must be a non-empty string');
+    await expectReject(service.getLookupIndexKeys(''), 'tenant id must be a non-empty string');
+    await expectReject(service.getLookupIndexKeys(null as unknown as string), 'tenant id must be a non-empty string');
+  });
+
+  it('[167.11] keeps the rotated current key version when a paused earlier load finishes after TTL expiry', async () => {
+    const { kms, store, clock } = setup({ cacheTtlMs: 60000 });
+    await seed(kms, store, 'data', 'tenant-a', 1);
+    await seed(kms, store, 'index', 'tenant-a', 1);
+
+    let pauseNextDataRead = true;
+    let signalPaused!: () => void;
+    const paused = new Promise<void>((resolve) => {
+      signalPaused = resolve;
+    });
+    let releaseRead!: () => void;
+    const released = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+
+    const controlledStore: TenantKeyStore = {
+      findLatest: async (kind, tenantId) => {
+        const row = await store.findLatest(kind, tenantId);
+        if (pauseNextDataRead && kind === 'data' && tenantId === 'tenant-a') {
+          pauseNextDataRead = false;
+          signalPaused();
+          await released;
+        }
+        return row;
+      },
+      findVersion: (kind, tenantId, keyVersion) => store.findVersion(kind, tenantId, keyVersion),
+      insert: (kind, row) => store.insert(kind, row),
+      findPrevious: (kind, tenantId, beforeVersion) => store.findPrevious(kind, tenantId, beforeVersion),
+      insertPair: (pair) => store.insertPair(pair),
+    };
+    const service = new TenantKeyService({ kms, store: controlledStore, cacheTtlMs: 60000, now: clock.now });
+
+    const staleLoad = service.getCurrentDataKey('tenant-a');
+    await paused;
+
+    const rotated = await service.rotateTenantKey('tenant-a');
+    expect(rotated).toEqual({ dataKeyVersion: 2, indexKeyVersion: 2 });
+
+    clock.t += 60000;
+    releaseRead();
+    expect((await staleLoad).keyVersion).toBe(1);
+
+    expect((await service.getCurrentDataKey('tenant-a')).keyVersion).toBe(2);
+  });
+
+  it('[167.12] finds the nearest lower index key version when versions have a gap', async () => {
+    const { kms, store, service } = setup({ cacheTtlMs: 60000 });
+    const v1 = await seed(kms, store, 'index', 'tenant-a', 1);
+    const v3 = await seed(kms, store, 'index', 'tenant-a', 3);
+
+    const tenantAKeys = await service.getLookupIndexKeys('tenant-a');
+    expect(tenantAKeys.map((k) => k.keyVersion)).toEqual([3, 1]);
+    expect(tenantAKeys[0].key.equals(v3)).toBe(true);
+    expect(tenantAKeys[1].key.equals(v1)).toBe(true);
+
+    const v2 = await seed(kms, store, 'index', 'tenant-b', 2);
+    const tenantBKeys = await service.getLookupIndexKeys('tenant-b');
+    expect(tenantBKeys.map((k) => k.keyVersion)).toEqual([2]);
+    expect(tenantBKeys[0].key.equals(v2)).toBe(true);
+  });
+
+  it('[167.13] rejects rotation and lookup when a custom store lacks required optional methods', async () => {
+    const { kms, store } = setup();
+    const minimalStore: TenantKeyStore = {
+      findLatest: (kind, tenantId) => store.findLatest(kind, tenantId),
+      findVersion: (kind, tenantId, keyVersion) => store.findVersion(kind, tenantId, keyVersion),
+      insert: (kind, row) => store.insert(kind, row),
+    };
+    const service = new TenantKeyService({ kms, store: minimalStore });
+
+    await expectReject(service.rotateTenantKey('tenant-a'), 'tenant key store does not support atomic rotation');
+    expect(kms.wrapCalls).toBe(0);
+    await expectReject(service.getLookupIndexKeys('tenant-a'), 'tenant key store does not support previous key lookup');
+  });
+
+  it('keeps cached current versions on a second instance until TTL expires', async () => {
+    const { kms, store, clock, service: instance1 } = setup({ cacheTtlMs: 60000 });
+    const instance2 = new TenantKeyService({ kms, store, cacheTtlMs: 60000, now: clock.now });
+
+    await instance1.getCurrentDataKey('tenant-a');
+    await instance1.getCurrentIndexKey('tenant-a');
+    expect((await instance2.getLookupIndexKeys('tenant-a')).map((k) => k.keyVersion)).toEqual([1]);
+
+    await instance1.rotateTenantKey('tenant-a');
+    expect((await instance2.getLookupIndexKeys('tenant-a')).map((k) => k.keyVersion)).toEqual([1]);
+
+    clock.t += 60000;
+    expect((await instance2.getLookupIndexKeys('tenant-a')).map((k) => k.keyVersion)).toEqual([2, 1]);
+  });
 });
 
 describe('InMemoryTenantKeyStore', () => {
@@ -290,5 +569,27 @@ describe('InMemoryTenantKeyStore', () => {
     expect(await store.insert('index', { tenantId: 't', keyVersion: 1, wrappedKey: 'c' })).toBe('inserted');
     const latest = (await store.findLatest('data', 't')) as TenantKeyRecord;
     expect(latest.wrappedKey).toBe('a');
+  });
+
+  it('supports findPrevious and atomic insertPair', async () => {
+    const store = new InMemoryTenantKeyStore();
+    expect(await store.insertPair({
+      data: { tenantId: 't', keyVersion: 1, wrappedKey: 'd1' },
+      index: { tenantId: 't', keyVersion: 1, wrappedKey: 'i1' },
+    })).toBe('inserted');
+    expect(await store.insertPair({
+      data: { tenantId: 't', keyVersion: 3, wrappedKey: 'd3' },
+      index: { tenantId: 't', keyVersion: 3, wrappedKey: 'i3' },
+    })).toBe('inserted');
+    expect((await store.findPrevious('index', 't', 3))?.keyVersion).toBe(1);
+    expect(await store.findPrevious('index', 't', 1)).toBeUndefined();
+
+    // Conflict on index leaves data untouched.
+    expect(await store.insertPair({
+      data: { tenantId: 't', keyVersion: 4, wrappedKey: 'd4' },
+      index: { tenantId: 't', keyVersion: 3, wrappedKey: 'i3-dup' },
+    })).toBe('conflict');
+    expect(await store.findVersion('data', 't', 4)).toBeUndefined();
+    expect((await store.findVersion('index', 't', 3))?.wrappedKey).toBe('i3');
   });
 });

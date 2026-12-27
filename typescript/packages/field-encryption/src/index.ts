@@ -7,5 +7,7 @@ export { AwsKmsProvider, AwsKmsProviderOptions } from './aws-kms-provider';
 export { GcpKmsProvider, GcpKmsProviderOptions } from './gcp-kms-provider';
 export { createKmsProvider, CreateKmsProviderOptions } from './kms-provider-factory';
 export { InMemoryTenantKeyStore, TenantKeyKind, TenantKeyRecord, TenantKeyStore } from './tenant-key-store';
+export type { TenantKeyPairInsert } from './tenant-key-store';
 export { TenantKey, TenantKeyService, TenantKeyServiceOptions } from './tenant-key-service';
+export type { RotatedTenantKeys } from './tenant-key-service';
 export type { FieldEncryptionEntity, FieldEncryptionField, FieldEncryptionManifest } from './manifest';

@@ -9,10 +9,18 @@ export interface TenantKeyRecord {
   createdAt: Date;
 }
 
+/** One wrapped data key and one wrapped index key to insert atomically. */
+export interface TenantKeyPairInsert {
+  data: { tenantId: string; keyVersion: number; wrappedKey: string };
+  index: { tenantId: string; keyVersion: number; wrappedKey: string };
+}
+
 /**
  * The storage port of TenantKeyService. The store keeps only wrapped keys.
  * insert returns 'conflict' when a row with the same tenant id and key
  * version exists. After a committed insert, findVersion must find the row.
+ * findPrevious and insertPair are optional for backwards compatibility with
+ * read/write callers, and are required by getLookupIndexKeys and rotateTenantKey.
  */
 export interface TenantKeyStore {
   findLatest(kind: TenantKeyKind, tenantId: string): Promise<TenantKeyRecord | undefined>;
@@ -21,6 +29,12 @@ export interface TenantKeyStore {
     kind: TenantKeyKind,
     row: { tenantId: string; keyVersion: number; wrappedKey: string },
   ): Promise<'inserted' | 'conflict'>;
+  findPrevious?(
+    kind: TenantKeyKind,
+    tenantId: string,
+    beforeVersion: number,
+  ): Promise<TenantKeyRecord | undefined>;
+  insertPair?(pair: TenantKeyPairInsert): Promise<'inserted' | 'conflict'>;
 }
 
 function copy(row: TenantKeyRecord): TenantKeyRecord {
@@ -44,6 +58,20 @@ export class InMemoryTenantKeyStore implements TenantKeyStore {
     return row ? copy(row) : undefined;
   }
 
+  async findPrevious(
+    kind: TenantKeyKind,
+    tenantId: string,
+    beforeVersion: number,
+  ): Promise<TenantKeyRecord | undefined> {
+    let previous: TenantKeyRecord | undefined;
+    for (const row of this.rows[kind]) {
+      if (row.tenantId === tenantId && row.keyVersion < beforeVersion && (!previous || row.keyVersion > previous.keyVersion)) {
+        previous = row;
+      }
+    }
+    return previous ? copy(previous) : undefined;
+  }
+
   async insert(
     kind: TenantKeyKind,
     row: { tenantId: string; keyVersion: number; wrappedKey: string },
@@ -56,6 +84,30 @@ export class InMemoryTenantKeyStore implements TenantKeyStore {
       keyVersion: row.keyVersion,
       wrappedKey: row.wrappedKey,
       createdAt: new Date(),
+    });
+    return 'inserted';
+  }
+
+  async insertPair(pair: TenantKeyPairInsert): Promise<'inserted' | 'conflict'> {
+    const hasData = this.rows.data.some(
+      (r) => r.tenantId === pair.data.tenantId && r.keyVersion === pair.data.keyVersion,
+    );
+    const hasIndex = this.rows.index.some(
+      (r) => r.tenantId === pair.index.tenantId && r.keyVersion === pair.index.keyVersion,
+    );
+    if (hasData || hasIndex) return 'conflict';
+    const createdAt = new Date();
+    this.rows.data.push({
+      tenantId: pair.data.tenantId,
+      keyVersion: pair.data.keyVersion,
+      wrappedKey: pair.data.wrappedKey,
+      createdAt,
+    });
+    this.rows.index.push({
+      tenantId: pair.index.tenantId,
+      keyVersion: pair.index.keyVersion,
+      wrappedKey: pair.index.wrappedKey,
+      createdAt: new Date(createdAt.getTime()),
     });
     return 'inserted';
   }

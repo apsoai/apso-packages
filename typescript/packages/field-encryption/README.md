@@ -81,33 +81,51 @@ const oldKey = await keys.getDataKey(tenantId, 1);
 ```
 
 ```ts
+interface RotatedTenantKeys {
+  dataKeyVersion: number;
+  indexKeyVersion: number;
+}
+
+interface TenantKeyPairInsert {
+  data: { tenantId: string; keyVersion: number; wrappedKey: string };
+  index: { tenantId: string; keyVersion: number; wrappedKey: string };
+}
+
 class TenantKeyService {
   constructor(options: { kms: KmsProvider; store: TenantKeyStore; cacheTtlMs?: number; now?: () => number });
   getCurrentDataKey(tenantId: string): Promise<{ key: Buffer; keyVersion: number }>;
   getCurrentIndexKey(tenantId: string): Promise<{ key: Buffer; keyVersion: number }>;
   getDataKey(tenantId: string, keyVersion: number): Promise<Buffer>;
   getIndexKey(tenantId: string, keyVersion: number): Promise<Buffer>;
+  getLookupIndexKeys(tenantId: string): Promise<{ key: Buffer; keyVersion: number }[]>;
+  rotateTenantKey(tenantId: string): Promise<RotatedTenantKeys>;
 }
 
 interface TenantKeyStore {
   findLatest(kind: 'data' | 'index', tenantId: string): Promise<TenantKeyRecord | undefined>;
   findVersion(kind: 'data' | 'index', tenantId: string, keyVersion: number): Promise<TenantKeyRecord | undefined>;
   insert(kind: 'data' | 'index', row: { tenantId: string; keyVersion: number; wrappedKey: string }): Promise<'inserted' | 'conflict'>;
+  findPrevious?(kind: 'data' | 'index', tenantId: string, beforeVersion: number): Promise<TenantKeyRecord | undefined>;
+  insertPair?(pair: TenantKeyPairInsert): Promise<'inserted' | 'conflict'>;
 }
 ```
 
 - The current key is the stored row with the highest key version for the tenant.
 - `InMemoryTenantKeyStore` is for tests and local development. `TypeOrmTenantKeyStore` is in `@apso/field-encryption/typeorm`, so the package root does not load `typeorm`.
+- `findPrevious` and `insertPair` are optional on `TenantKeyStore` so existing custom stores stay compatible for reads and writes. `rotateTenantKey` requires `insertPair` and never falls back to sequential inserts. `getLookupIndexKeys` requires `findPrevious` and never falls back to `keyVersion - 1`.
+- `rotateTenantKey(tenantId)` creates a new independent 32-byte data key and index key for one tenant, wraps both with `KmsProvider.wrapKey`, and inserts the pair atomically through `store.insertPair`. It returns `{ dataKeyVersion, indexKeyVersion }` without exposing raw key bytes. If a concurrent write causes a conflict with both winning rows present, it unwraps and accepts those winning rows. If the conflict is incomplete (for example, after a concurrent first-use insert), it retries once and otherwise throws `key rotation conflict`. Rotating a tenant with no existing keys creates version 1 data and index keys.
+- `getLookupIndexKeys(tenantId)` returns `[current]` when the current index key is version 1 or no lower version exists, or `[current, previous]` where `previous` is the nearest lower stored index key version for that tenant (including across gaps).
 - When 2 processes make the first key of a tenant at the same time, the unique index rejects the second insert. The second process then reads and uses the key that the first process stored. The store must find a committed row on the next read.
 - Concurrent calls for the same key in one process share 1 KMS call.
 - Each caller gets its own copy of a key.
-- The service makes these errors: `tenant id must be a non-empty string`, `cache TTL must be a non-negative integer`, `key version must be a positive integer`, `key version not found`, `data key must be 32 bytes` and `index key must be 32 bytes`. These messages never contain a tenant id, a key or a wrapped key. The service never logs.
+- The service makes these errors: `tenant id must be a non-empty string`, `cache TTL must be a non-negative integer`, `key version must be a positive integer`, `key version not found`, `data key must be 32 bytes`, `index key must be 32 bytes`, `tenant key store does not support atomic rotation`, `tenant key store does not support previous key lookup` and `key rotation conflict`. These messages never contain a tenant id, a key or a wrapped key. The service never logs.
 
 ### Cache rules
 
 - `cacheTtlMs` defaults to 300000 (5 minutes). `0` turns off the cache, so each read calls the KMS.
 - An entry expires when `now() >= expiresAt`. A read deletes an expired entry. There is no timer and no capacity limit.
 - A failed KMS call or a failed store call is never cached. The next call tries again.
+- `rotateTenantKey` updates only the calling `TenantKeyService` instance's cache immediately (and prevents an in-flight earlier `loadCurrent` on that instance from downgrading `current`, even after TTL expiry). Other `TenantKeyService` instances keep using their cached current versions for writes and blind-index lookups until their `current` entry expires (or immediately when `cacheTtlMs` is `0`).
 
 ### Tables
 
@@ -128,6 +146,7 @@ The consuming service owns the migration. The package ships the TypeORM entities
 - `organization_data_keys` has the unique index `UQ_organization_data_keys_tenant_version` on (`tenant_id`, `key_version`).
 - `organization_index_keys` has the unique index `UQ_organization_index_keys_tenant_version` on (`tenant_id`, `key_version`).
 - `TypeOrmTenantKeyStore` reads a Postgres unique violation (`23505`) on that index as a conflict. It rethrows every other error.
+- `TypeOrmTenantKeyStore.findPrevious` queries the highest version strictly below `beforeVersion` (`LessThan(beforeVersion)` ordered descending). `TypeOrmTenantKeyStore.insertPair` inserts both rows inside one `dataSource.transaction`, rolls back and returns `'conflict'` on a `23505` violation for either table's unique index, and rethrows every other error unchanged after rollback.
 
 ## NestJS and TypeORM
 
@@ -160,8 +179,20 @@ Use entity queries to read decrypted values.
 The subscriber returns legacy plaintext and null values as stored.
 If the service uses domain events, exclude protected fields from the event mapper output.
 
-Inject `FieldEncryptionSubscriber` and call `blindIndexFor(tenantId, entity, field, value)` to compute an exact-match filter.
+Inject `FieldEncryptionSubscriber` and call `blindIndexFor(tenantId, entity, field, value)` to compute the current blind index, or `blindIndexesFor(tenantId, entity, field, value)` to compute exact-match filters for the current and previous index key versions (for example with TypeORM `In(indexes)`).
+Call `subscriber.rotateTenantKey(tenantId)` to rotate one tenant's data and index keys.
 Filter by the tenant and the matching `<field>_bidx` property.
+
+> **Warning:** `blindIndexesFor` and `getLookupIndexKeys` cover only a two-version search window (the current index key version and the nearest lower stored version). After a second rotation (`v1 -> v2 -> v3`), lookups return only versions `3` and `2`:
+>
+> ```ts
+> // After v1 -> v2: returns ['b1:2:...', 'b1:1:...'] (v1 and v2 rows match).
+> // After v2 -> v3: returns ['b1:3:...', 'b1:2:...'] (untouched v1 rows stop matching).
+> const indexes = await subscriber.blindIndexesFor(tenantId, 'Note', 'privateText', 'shared text');
+> const rows = await notes.find({ where: { tenantId, privateText_bidx: In(indexes) } });
+> ```
+>
+> Existing untouched `v1` rows remain readable via their stored `v1:1:` envelope key version, but they stop matching blind-index lookups until backfilled (issue #168) or re-saved.
 
 The Nest module uses the default DataSource unless you supply `dataSourceToken`.
 The module creates the configured KMS provider and the TypeORM tenant key store.
@@ -221,4 +252,3 @@ Install the SDK in the service: `npm install @google-cloud/kms`.
 - `KmsProvider` has no encryption context argument yet.
 - An expired key stays in process memory until the next read of that cache entry or until garbage collection.
 - The cache cannot erase copies of a key that callers keep.
-- `TenantKeyService` has no rotate method yet.

@@ -14,6 +14,12 @@ export interface TenantKey {
   keyVersion: number;
 }
 
+/** The current key versions created or accepted by rotateTenantKey. */
+export interface RotatedTenantKeys {
+  dataKeyVersion: number;
+  indexKeyVersion: number;
+}
+
 export interface TenantKeyServiceOptions {
   kms: KmsProvider;
   store: TenantKeyStore;
@@ -80,6 +86,8 @@ export class TenantKeyService {
   private readonly keys: Nested<Map<number, CachedKey>> = new Map();
   /** kind, then tenant id: the current key version. */
   private readonly current: Nested<CachedCurrent> = new Map();
+  /** kind, then tenant id: incremented when rotateTenantKey updates current. */
+  private readonly currentEpoch: Nested<number> = new Map();
   private readonly pendingKeys: Nested<Map<number, Promise<Buffer>>> = new Map();
   private readonly pendingCurrent: Nested<Promise<TenantKey>> = new Map();
 
@@ -108,6 +116,74 @@ export class TenantKeyService {
 
   getIndexKey(tenantId: string, keyVersion: number): Promise<Buffer> {
     return this.getVersion('index', tenantId, keyVersion);
+  }
+
+  async getLookupIndexKeys(tenantId: string): Promise<TenantKey[]> {
+    assertTenantId(tenantId);
+    const findPrevious = this.store.findPrevious;
+    if (typeof findPrevious !== 'function') {
+      throw new FieldEncryptionError('tenant key store does not support previous key lookup');
+    }
+    const current = await this.getCurrentIndexKey(tenantId);
+    if (current.keyVersion === FIRST_VERSION) return [current];
+    const previous = await findPrevious.call(this.store, 'index', tenantId, current.keyVersion);
+    if (!previous) return [current];
+    const key = await this.getIndexKey(tenantId, previous.keyVersion);
+    return [current, { key, keyVersion: previous.keyVersion }];
+  }
+
+  async rotateTenantKey(tenantId: string): Promise<RotatedTenantKeys> {
+    assertTenantId(tenantId);
+    const insertPair = this.store.insertPair;
+    if (typeof insertPair !== 'function') {
+      throw new FieldEncryptionError('tenant key store does not support atomic rotation');
+    }
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const [latestData, latestIndex] = await Promise.all([
+        this.store.findLatest('data', tenantId),
+        this.store.findLatest('index', tenantId),
+      ]);
+      const dataKeyVersion = latestData ? latestData.keyVersion + 1 : FIRST_VERSION;
+      const indexKeyVersion = latestIndex ? latestIndex.keyVersion + 1 : FIRST_VERSION;
+      assertKeyVersion(dataKeyVersion);
+      assertKeyVersion(indexKeyVersion);
+
+      const dataKey = randomBytes(KEY_LENGTH);
+      const indexKey = randomBytes(KEY_LENGTH);
+      let winnerData: Buffer | undefined;
+      let winnerIndex: Buffer | undefined;
+      try {
+        const wrappedData = await this.kms.wrapKey(dataKey);
+        const wrappedIndex = await this.kms.wrapKey(indexKey);
+        const outcome = await insertPair.call(this.store, {
+          data: { tenantId, keyVersion: dataKeyVersion, wrappedKey: wrappedData },
+          index: { tenantId, keyVersion: indexKeyVersion, wrappedKey: wrappedIndex },
+        });
+        if (outcome === 'inserted') {
+          this.commitRotatedKeys(tenantId, dataKeyVersion, dataKey, indexKeyVersion, indexKey);
+          return { dataKeyVersion, indexKeyVersion };
+        }
+
+        const [existingData, existingIndex] = await Promise.all([
+          this.store.findVersion('data', tenantId, dataKeyVersion),
+          this.store.findVersion('index', tenantId, indexKeyVersion),
+        ]);
+        if (!existingData || !existingIndex) continue;
+
+        winnerData = await this.unwrap('data', existingData.wrappedKey);
+        winnerIndex = await this.unwrap('index', existingIndex.wrappedKey);
+        this.commitRotatedKeys(tenantId, dataKeyVersion, winnerData, indexKeyVersion, winnerIndex);
+        return { dataKeyVersion, indexKeyVersion };
+      } finally {
+        dataKey.fill(0);
+        indexKey.fill(0);
+        winnerData?.fill(0);
+        winnerIndex?.fill(0);
+      }
+    }
+
+    throw new FieldEncryptionError('key rotation conflict');
   }
 
   private async getCurrent(kind: TenantKeyKind, tenantId: string): Promise<TenantKey> {
@@ -157,10 +233,11 @@ export class TenantKeyService {
   }
 
   private async loadCurrent(kind: TenantKeyKind, tenantId: string): Promise<TenantKey> {
+    const epoch = this.epochOf(kind, tenantId);
     const latest = await this.store.findLatest(kind, tenantId);
     if (latest) {
       const key = await this.unwrap(kind, latest.wrappedKey);
-      this.remember(kind, tenantId, latest.keyVersion, key, true);
+      this.remember(kind, tenantId, latest.keyVersion, key, epoch === this.epochOf(kind, tenantId));
       return { key, keyVersion: latest.keyVersion };
     }
 
@@ -168,7 +245,7 @@ export class TenantKeyService {
     const wrappedKey = await this.kms.wrapKey(created);
     const outcome = await this.store.insert(kind, { tenantId, keyVersion: FIRST_VERSION, wrappedKey });
     if (outcome === 'inserted') {
-      this.remember(kind, tenantId, FIRST_VERSION, created, true);
+      this.remember(kind, tenantId, FIRST_VERSION, created, epoch === this.epochOf(kind, tenantId));
       return { key: created, keyVersion: FIRST_VERSION };
     }
 
@@ -177,8 +254,31 @@ export class TenantKeyService {
     const winner = await this.store.findVersion(kind, tenantId, FIRST_VERSION);
     if (!winner) throw new FieldEncryptionError('key version not found');
     const key = await this.unwrap(kind, winner.wrappedKey);
-    this.remember(kind, tenantId, FIRST_VERSION, key, true);
+    this.remember(kind, tenantId, FIRST_VERSION, key, epoch === this.epochOf(kind, tenantId));
     return { key, keyVersion: FIRST_VERSION };
+  }
+
+  private epochOf(kind: TenantKeyKind, tenantId: string): number {
+    return getNested(this.currentEpoch, kind, tenantId) ?? 0;
+  }
+
+  private commitRotatedKeys(
+    tenantId: string,
+    dataKeyVersion: number,
+    dataKey: Buffer,
+    indexKeyVersion: number,
+    indexKey: Buffer,
+  ): void {
+    this.commitRotatedKind('data', tenantId, dataKeyVersion, dataKey);
+    this.commitRotatedKind('index', tenantId, indexKeyVersion, indexKey);
+  }
+
+  private commitRotatedKind(kind: TenantKeyKind, tenantId: string, keyVersion: number, key: Buffer): void {
+    setNested(this.currentEpoch, kind, tenantId, this.epochOf(kind, tenantId) + 1);
+    deleteNested(this.pendingCurrent, kind, tenantId);
+    const existing = getNested(this.current, kind, tenantId);
+    const isCurrent = !existing || this.now() >= existing.expiresAt || keyVersion >= existing.keyVersion;
+    this.remember(kind, tenantId, keyVersion, key, isCurrent);
   }
 
   private async loadVersion(kind: TenantKeyKind, tenantId: string, keyVersion: number): Promise<Buffer> {
