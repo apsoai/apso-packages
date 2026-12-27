@@ -743,6 +743,232 @@ describe('TenantKeyService', () => {
     expect(kms.unwrapCalls).toHaveLength(unwrapAfterReload);
     expect((await service.getLookupIndexKeys('tenant-a')).map((k) => k.keyVersion)).toEqual([3, 2]);
   });
+
+  it.each([
+    ['a cold cache', false],
+    ['only version 1 previously observed', true],
+  ])('keeps version 3 current when an in-flight v3 load finishes after a delayed v2 conflict on %s', async (_label, warmV1) => {
+    const { kms, store, clock } = setup({ cacheTtlMs: 60000 });
+    await seed(kms, store, 'data', 'tenant-a', 1);
+    await seed(kms, store, 'index', 'tenant-a', 1);
+    const other = new TenantKeyService({ kms, store, cacheTtlMs: 60000, now: clock.now });
+
+    let injectConflict = true;
+    let dataV2Wrapped: string | undefined;
+    let dataV3Wrapped: string | undefined;
+    let indexV3Wrapped: string | undefined;
+    let findLatestCalls = 0;
+
+    let signalConflictPaused!: () => void;
+    const conflictPaused = new Promise<void>((resolve) => {
+      signalConflictPaused = resolve;
+    });
+    let releaseConflict!: () => void;
+    const conflictReleased = new Promise<void>((resolve) => {
+      releaseConflict = resolve;
+    });
+
+    let pausedV3Unwraps = 0;
+    let signalV3Paused!: () => void;
+    const v3Paused = new Promise<void>((resolve) => {
+      signalV3Paused = resolve;
+    });
+    let releaseV3!: () => void;
+    const v3Released = new Promise<void>((resolve) => {
+      releaseV3 = resolve;
+    });
+
+    const controlledStore: TenantKeyStore = {
+      findLatest: async (kind, tenantId) => {
+        findLatestCalls += 1;
+        return store.findLatest(kind, tenantId);
+      },
+      findVersion: (kind, tenantId, keyVersion) => store.findVersion(kind, tenantId, keyVersion),
+      insert: (kind, row) => store.insert(kind, row),
+      findPrevious: (kind, tenantId, beforeVersion) => store.findPrevious(kind, tenantId, beforeVersion),
+      insertPair: async (pair) => {
+        if (injectConflict) {
+          injectConflict = false;
+          expect(await other.rotateTenantKey('tenant-a')).toEqual({ dataKeyVersion: 2, indexKeyVersion: 2 });
+          dataV2Wrapped = (await store.findVersion('data', 'tenant-a', 2))!.wrappedKey;
+        }
+        return store.insertPair(pair);
+      },
+    };
+    const controlledKms: KmsProvider = {
+      wrapKey: (dataKey) => kms.wrapKey(dataKey),
+      unwrapKey: async (wrappedKey) => {
+        if (wrappedKey === dataV2Wrapped) {
+          dataV2Wrapped = undefined;
+          signalConflictPaused();
+          await conflictReleased;
+        } else if (wrappedKey === dataV3Wrapped || wrappedKey === indexV3Wrapped) {
+          pausedV3Unwraps += 1;
+          if (pausedV3Unwraps === 2) signalV3Paused();
+          await v3Released;
+        }
+        return kms.unwrapKey(wrappedKey);
+      },
+    };
+    const service = new TenantKeyService({ kms: controlledKms, store: controlledStore, cacheTtlMs: 60000, now: clock.now });
+
+    if (warmV1) {
+      expect((await service.getCurrentDataKey('tenant-a')).keyVersion).toBe(1);
+      expect((await service.getCurrentIndexKey('tenant-a')).keyVersion).toBe(1);
+    }
+
+    const r1 = service.rotateTenantKey('tenant-a');
+    await conflictPaused;
+
+    expect(await other.rotateTenantKey('tenant-a')).toEqual({ dataKeyVersion: 3, indexKeyVersion: 3 });
+    dataV3Wrapped = (await store.findVersion('data', 'tenant-a', 3))!.wrappedKey;
+    indexV3Wrapped = (await store.findVersion('index', 'tenant-a', 3))!.wrappedKey;
+    if (warmV1) clock.t += 60000;
+
+    const loadData = service.getCurrentDataKey('tenant-a');
+    const loadIndex = service.getCurrentIndexKey('tenant-a');
+    await v3Paused;
+
+    releaseConflict();
+    expect(await r1).toEqual({ dataKeyVersion: 2, indexKeyVersion: 2 });
+
+    releaseV3();
+    expect((await loadData).keyVersion).toBe(3);
+    expect((await loadIndex).keyVersion).toBe(3);
+
+    const findLatestAfterLoad = findLatestCalls;
+    const unwrapAfterLoad = kms.unwrapCalls.length;
+    expect((await service.getCurrentDataKey('tenant-a')).keyVersion).toBe(3);
+    expect((await service.getCurrentIndexKey('tenant-a')).keyVersion).toBe(3);
+    expect(findLatestCalls).toBe(findLatestAfterLoad);
+    expect(kms.unwrapCalls).toHaveLength(unwrapAfterLoad);
+    expect((await service.getLookupIndexKeys('tenant-a')).map((k) => k.keyVersion)).toEqual([3, 2]);
+  });
+
+  it.each([60000, 0])(
+    'does not downgrade version 3 when a lagging v2 load finishes after the older v3 load promoted it (cacheTtlMs=%i)',
+    async (cacheTtlMs) => {
+      const { kms, store, clock } = setup({ cacheTtlMs });
+      await seed(kms, store, 'data', 'tenant-a', 1);
+      await seed(kms, store, 'index', 'tenant-a', 1);
+      const other = new TenantKeyService({ kms, store, cacheTtlMs: 60000, now: clock.now });
+
+      let injectConflict = true;
+      let dataV2Wrapped: string | undefined;
+      let dataV3Wrapped: string | undefined;
+      let pauseLaggingV2 = false;
+      let returnLaggingV2 = false;
+      let findLatestCalls = 0;
+
+      let signalConflictPaused!: () => void;
+      const conflictPaused = new Promise<void>((resolve) => {
+        signalConflictPaused = resolve;
+      });
+      let releaseConflict!: () => void;
+      const conflictReleased = new Promise<void>((resolve) => {
+        releaseConflict = resolve;
+      });
+
+      let signalV3Paused!: () => void;
+      const v3Paused = new Promise<void>((resolve) => {
+        signalV3Paused = resolve;
+      });
+      let releaseV3!: () => void;
+      const v3Released = new Promise<void>((resolve) => {
+        releaseV3 = resolve;
+      });
+
+      let signalLaggingPaused!: () => void;
+      const laggingPaused = new Promise<void>((resolve) => {
+        signalLaggingPaused = resolve;
+      });
+      let releaseLagging!: () => void;
+      const laggingReleased = new Promise<void>((resolve) => {
+        releaseLagging = resolve;
+      });
+
+      const controlledStore: TenantKeyStore = {
+        findLatest: async (kind, tenantId) => {
+          findLatestCalls += 1;
+          if (returnLaggingV2 && kind === 'data' && tenantId === 'tenant-a') {
+            returnLaggingV2 = false;
+            return store.findVersion(kind, tenantId, 2);
+          }
+          return store.findLatest(kind, tenantId);
+        },
+        findVersion: (kind, tenantId, keyVersion) => store.findVersion(kind, tenantId, keyVersion),
+        insert: (kind, row) => store.insert(kind, row),
+        findPrevious: (kind, tenantId, beforeVersion) => store.findPrevious(kind, tenantId, beforeVersion),
+        insertPair: async (pair) => {
+          if (injectConflict) {
+            injectConflict = false;
+            expect(await other.rotateTenantKey('tenant-a')).toEqual({ dataKeyVersion: 2, indexKeyVersion: 2 });
+            dataV2Wrapped = (await store.findVersion('data', 'tenant-a', 2))!.wrappedKey;
+          }
+          return store.insertPair(pair);
+        },
+      };
+      const controlledKms: KmsProvider = {
+        wrapKey: (dataKey) => kms.wrapKey(dataKey),
+        unwrapKey: async (wrappedKey) => {
+          if (wrappedKey === dataV2Wrapped) {
+            dataV2Wrapped = undefined;
+            signalConflictPaused();
+            await conflictReleased;
+          } else if (wrappedKey === dataV3Wrapped) {
+            dataV3Wrapped = undefined;
+            signalV3Paused();
+            await v3Released;
+          } else if (pauseLaggingV2) {
+            pauseLaggingV2 = false;
+            signalLaggingPaused();
+            await laggingReleased;
+          }
+          return kms.unwrapKey(wrappedKey);
+        },
+      };
+      const service = new TenantKeyService({ kms: controlledKms, store: controlledStore, cacheTtlMs, now: clock.now });
+
+      const r1 = service.rotateTenantKey('tenant-a');
+      await conflictPaused;
+
+      expect(await other.rotateTenantKey('tenant-a')).toEqual({ dataKeyVersion: 3, indexKeyVersion: 3 });
+      dataV3Wrapped = (await store.findVersion('data', 'tenant-a', 3))!.wrappedKey;
+      const v3Load = service.getCurrentDataKey('tenant-a');
+      await v3Paused;
+
+      // R1 commits v2, bumping currentEpoch to 1 and deleting pendingCurrent.
+      releaseConflict();
+      expect(await r1).toEqual({ dataKeyVersion: 2, indexKeyVersion: 2 });
+
+      if (cacheTtlMs > 0) clock.t += cacheTtlMs;
+      // Start a lagging load at epoch 1 that sees v2 and stalls inside unwrap.
+      returnLaggingV2 = true;
+      pauseLaggingV2 = true;
+      const laggingLoad = service.getCurrentDataKey('tenant-a');
+      await laggingPaused;
+
+      // v3Load finishes first, promoting v3 to currentVersion=3 and clearing pendingCurrent.
+      releaseV3();
+      expect((await v3Load).keyVersion).toBe(3);
+
+      if (cacheTtlMs === 0) {
+        // A new caller while laggingLoad is still paused must not coalesce onto laggingLoad.
+        expect((await service.getCurrentDataKey('tenant-a')).keyVersion).toBe(3);
+      }
+
+      releaseLagging();
+      expect((await laggingLoad).keyVersion).toBe(2);
+
+      const findLatestAfter = findLatestCalls;
+      const unwrapAfter = kms.unwrapCalls.length;
+      expect((await service.getCurrentDataKey('tenant-a')).keyVersion).toBe(3);
+      if (cacheTtlMs > 0) {
+        expect(findLatestCalls).toBe(findLatestAfter);
+        expect(kms.unwrapCalls).toHaveLength(unwrapAfter);
+      }
+    },
+  );
 });
 
 describe('InMemoryTenantKeyStore', () => {

@@ -88,7 +88,7 @@ export class TenantKeyService {
   private readonly current: Nested<CachedCurrent> = new Map();
   /** kind, then tenant id: highest current key version observed, kept across cache expiry. */
   private readonly currentVersion: Nested<number> = new Map();
-  /** kind, then tenant id: incremented when rotateTenantKey updates current. */
+  /** kind, then tenant id: incremented when current advances to a higher key version. */
   private readonly currentEpoch: Nested<number> = new Map();
   private readonly pendingKeys: Nested<Map<number, Promise<Buffer>>> = new Map();
   private readonly pendingCurrent: Nested<Promise<TenantKey>> = new Map();
@@ -239,7 +239,7 @@ export class TenantKeyService {
     const latest = await this.store.findLatest(kind, tenantId);
     if (latest) {
       const key = await this.unwrap(kind, latest.wrappedKey);
-      this.remember(kind, tenantId, latest.keyVersion, key, epoch === this.epochOf(kind, tenantId));
+      this.rememberLoadedCurrent(kind, tenantId, epoch, latest.keyVersion, key);
       return { key, keyVersion: latest.keyVersion };
     }
 
@@ -247,7 +247,7 @@ export class TenantKeyService {
     const wrappedKey = await this.kms.wrapKey(created);
     const outcome = await this.store.insert(kind, { tenantId, keyVersion: FIRST_VERSION, wrappedKey });
     if (outcome === 'inserted') {
-      this.remember(kind, tenantId, FIRST_VERSION, created, epoch === this.epochOf(kind, tenantId));
+      this.rememberLoadedCurrent(kind, tenantId, epoch, FIRST_VERSION, created);
       return { key: created, keyVersion: FIRST_VERSION };
     }
 
@@ -256,7 +256,7 @@ export class TenantKeyService {
     const winner = await this.store.findVersion(kind, tenantId, FIRST_VERSION);
     if (!winner) throw new FieldEncryptionError('key version not found');
     const key = await this.unwrap(kind, winner.wrappedKey);
-    this.remember(kind, tenantId, FIRST_VERSION, key, epoch === this.epochOf(kind, tenantId));
+    this.rememberLoadedCurrent(kind, tenantId, epoch, FIRST_VERSION, key);
     return { key, keyVersion: FIRST_VERSION };
   }
 
@@ -281,6 +281,25 @@ export class TenantKeyService {
       this.remember(kind, tenantId, keyVersion, key, false);
       return;
     }
+    this.promoteCurrent(kind, tenantId, keyVersion, key);
+  }
+
+  private rememberLoadedCurrent(
+    kind: TenantKeyKind,
+    tenantId: string,
+    epoch: number,
+    keyVersion: number,
+    key: Buffer,
+  ): void {
+    const highest = getNested(this.currentVersion, kind, tenantId) ?? 0;
+    if (keyVersion > highest) {
+      this.promoteCurrent(kind, tenantId, keyVersion, key);
+      return;
+    }
+    this.remember(kind, tenantId, keyVersion, key, keyVersion === highest && epoch === this.epochOf(kind, tenantId));
+  }
+
+  private promoteCurrent(kind: TenantKeyKind, tenantId: string, keyVersion: number, key: Buffer): void {
     setNested(this.currentEpoch, kind, tenantId, this.epochOf(kind, tenantId) + 1);
     deleteNested(this.pendingCurrent, kind, tenantId);
     this.remember(kind, tenantId, keyVersion, key, true);
