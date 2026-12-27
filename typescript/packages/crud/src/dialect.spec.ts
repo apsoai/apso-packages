@@ -119,6 +119,11 @@ describe('resolveDialect (accepted dialects)', () => {
       expect(call).toThrow(`'${key}' query parameter is nestjsx syntax`);
       expect(call).toThrow(hint);
     });
+    it('names the filter parameter when Express 5 preserves array brackets', () => {
+      expect(() => resolveDialect({ 'filter[]': 'id||$notnull' }, undefined, only)).toThrow(
+        "'filter' query parameter is nestjsx syntax, and this route accepts the PostgREST",
+      );
+    });
     it('400s a nestjsx param even with X-Crud-Dialect: postgrest', () => {
       expect(() => resolveDialect({ filter: 'a||$eq||1' }, 'postgrest', only)).toThrow("'filter'");
     });

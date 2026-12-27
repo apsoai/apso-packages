@@ -190,8 +190,10 @@ export function resolveDialect(
   }
 
   if (only === 'postgrest') {
-    for (const key of Object.keys(query || {})) {
-      if (isNestjsxParam(key, (query as any)[key])) {
+    for (const [name, value] of Object.entries(query || {})) {
+      // Express 5 keeps the brackets in array parameter names.
+      const key = name.endsWith('[]') ? name.slice(0, -2) : name;
+      if (isNestjsxParam(key, value)) {
         throw new RequestQueryException(
           `The '${key}' query parameter is nestjsx syntax, and this route accepts the PostgREST ` +
             `query syntax only. Use ${POSTGREST_EQUIVALENT[key]}.`,
