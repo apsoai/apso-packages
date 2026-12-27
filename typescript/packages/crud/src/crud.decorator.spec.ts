@@ -628,7 +628,7 @@ describe('Crud Decorator', () => {
       const pkgJson = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
       expect(pkgJson.dependencies).not.toHaveProperty('@apso/crud-request');
 
-      const importPattern = /(?:from|require\(|import\()\s*['"]@apso\/crud-request['"]/;
+      const importPattern = new RegExp("(?:from|require\\(|import\\()\\s*['\"]@apso/crud-request['\"]");
       const walk = (dir: string): string[] =>
         fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry: any) => {
           const full = path.join(dir, entry.name);
