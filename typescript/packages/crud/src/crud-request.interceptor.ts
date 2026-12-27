@@ -70,8 +70,9 @@ export class CrudRequestInterceptor implements NestInterceptor {
     let parsedRequest: ParsedRequest | undefined;
     const res = context.switchToHttp().getResponse();
     try {
-      for (const key of Object.keys(request.query || {})) {
-        if (isNestjsxParam(key, request.query[key])) {
+      const rawQuery = request.query ?? {};
+      for (const key of Object.keys(rawQuery)) {
+        if (isNestjsxParam(key, rawQuery[key])) {
           throw new RequestQueryException(
             `The '${key}' query parameter is nestjsx syntax, and this route accepts the PostgREST ` +
               `query syntax only. Use ${POSTGREST_EQUIVALENT[key]}.`,
@@ -86,7 +87,7 @@ export class CrudRequestInterceptor implements NestInterceptor {
           "The application/vnd.pgrst.* media types are not supported. A list is always a JSON array; read one row with GET /<resource>/<id>.",
         );
       }
-      const query = isRead ? withRangeHeader(request.query, request.headers?.range) : request.query;
+      const query = isRead ? withRangeHeader(rawQuery, request.headers?.range) : rawQuery;
       parsedRequest = parser.parse(query, request.params, authContext);
       if (auth && typeof auth.insertOnly === 'function' && auth.insertOnly(auth.property ? request[auth.property] : request)) {
         parsedRequest.parsed.authInsertOnly = true;

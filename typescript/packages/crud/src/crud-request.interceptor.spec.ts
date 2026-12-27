@@ -311,4 +311,26 @@ describe('CrudRequestInterceptor PostgREST-only (#149)', () => {
       "Invalid filter for 'toString': expected op.value",
     );
   });
+
+  it('treats undefined and null request.query as an empty query on reads and writes', () => {
+    for (const method of ['GET', 'HEAD', undefined, 'POST', 'PATCH', 'PUT', 'DELETE']) {
+      for (const query of [undefined, null]) {
+        const { context, request } = makeContext(query, {}, {}, method);
+        interceptor.intercept(context, next);
+        expect(request[PARSED_CRUD_REQUEST_KEY].parsed).toMatchObject({
+          dialect: 'postgrest',
+          fields: [],
+          filter: [],
+          offset: 0,
+        });
+      }
+    }
+
+    const nullWithRange = makeContext(null, { range: '2-3' }, {}, 'GET');
+    interceptor.intercept(nullWithRange.context, next);
+    expect(nullWithRange.request[PARSED_CRUD_REQUEST_KEY].parsed).toMatchObject({
+      offset: 2,
+      limit: 2,
+    });
+  });
 });
