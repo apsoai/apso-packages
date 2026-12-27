@@ -1,18 +1,12 @@
 /**
- * Differential parity suite. --runInBand: two Nest apps + two pglite
- * instances per spec file.
- *
- * @apso/crud* resolve to the loose local packages' SOURCE (they are not yet
- * reconciled into this repo — apsoai/apso-packages#14 step 1). Every shared
- * runtime dep (typeorm, @nestjs/*, rxjs, ...) is force-mapped to THIS
- * workspace's node_modules so the loose packages' own nested node_modules
- * cannot create duplicate library instances (dual-typeorm breaks decorators
- * and DataSource identity).
+ * PostgREST suite with one @apso/crud Nest app and PGlite database per spec.
+ * Local @apso packages resolve to source. Shared runtime dependencies resolve
+ * to this standalone install to preserve NestJS and TypeORM identity.
  */
 const path = require('path');
 const fs = require('fs');
 
-// Monorepo crud packages (reconciled by #14 step 1 on the #24 branch)
+// Local monorepo CRUD packages.
 const PKGS = path.resolve(__dirname, '..');
 
 // Nest 9 (matching platform/server) conflicts with the workspace's Nest 10
@@ -43,10 +37,6 @@ module.exports = {
     '^@apso/mcp$': `${PKGS}/mcp/src/index.ts`,
     '^@modelcontextprotocol/sdk/(.*)$': `${nm('@modelcontextprotocol/sdk')}/dist/cjs/$1`,
     '^typeorm$': nm('typeorm'),
-    '^@nestjsx/crud$': nm('@nestjsx/crud'),
-    '^@nestjsx/crud-request$': nm('@nestjsx/crud-request'),
-    '^@nestjsx/crud-typeorm$': nm('@nestjsx/crud-typeorm'),
-    '^@nestjsx/util$': nm('@nestjsx/util'),
     '^@nestjs/platform-express$': nm('@nestjs/platform-express'),
     '^@nestjs/common$': nm('@nestjs/common'),
     '^@nestjs/core$': nm('@nestjs/core'),

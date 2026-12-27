@@ -24,11 +24,11 @@ afterEach(() => {
   fixtures.splice(0).forEach((dir) => rmSync(dir, { recursive: true, force: true }));
 });
 
-it('[162.1] passes the remaining source and preserves the reference app', () => {
+it('[162.1] passes the remaining source without the reference app', () => {
   expect(check(root).status).toBe(0);
   expect(existsSync(path.join(root, 'test/parity.spec.ts'))).toBe(false);
   expect(existsSync(path.join(root, 'src/matrix.ts'))).toBe(false);
-  expect(existsSync(path.join(root, 'src/app-nestjsx.ts'))).toBe(true);
+  expect(existsSync(path.join(root, 'src/app-nestjsx.ts'))).toBe(false);
   const dir = fixture('test/example.spec.ts', "import { MATRIX } from '../src/postgrest-matrix';");
   expect(check(dir).status).toBe(0);
 });

@@ -1,6 +1,5 @@
 /**
- * Per-entity @Crud query options, shared verbatim by both apps so any
- * behavioral difference comes from the library, not the config.
+ * Per-entity @Crud query options for the integration app.
  * Join whitelists mirror how platform/server declares joins (eager: false,
  * nested paths declared explicitly).
  */
@@ -33,7 +32,7 @@ export const AUTHOR_CRUD_QUERY = {
 /**
  * Eager semantics coverage: config-level eager join (post) must auto-join on
  * every request; the entity-level TypeORM eager relation (author) gets
- * whatever treatment the reference gives it — the tests pin that behavior.
+ * the treatment asserted by the /reviews tests.
  */
 export const REVIEW_CRUD_QUERY = {
   join: {
@@ -83,9 +82,7 @@ export const SHALLOW_AUTHOR_QUERY = {
 };
 
 /**
- * Soft delete for the memo controllers (#105). Typed any because nestjsx
- * 4.5.0's QueryOptions has no softDelete, and an object with only that key
- * fails its weak-type check (TS2559). 4.5.0 ignores the key at runtime.
+ * Soft delete query options for the memo controllers (#105).
  */
 export const MEMO_CRUD_QUERY: any = { softDelete: true };
 
@@ -99,7 +96,7 @@ export const SECURE_ROUTES = {
  * Auth scoping parity (mirrors platform/server tenant isolation): reads are
  * hard-scoped to authorId=1 and creates persist authorId=1 regardless of the
  * posted body. Filters/or must NOT be able to widen the scope.
- * Shape is nestjsx AuthOptions; both libraries receive the identical object.
+ * The filter and persist options apply to the scoped controllers.
  */
 export const SCOPED_AUTH = {
   filter: () => ({ authorId: 1 }),
