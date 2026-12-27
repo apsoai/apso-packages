@@ -321,3 +321,4 @@ Install the SDK in the service: `npm install @google-cloud/kms`.
 - `KmsProvider` has no encryption context argument yet.
 - An expired key stays in process memory until the next read of that cache entry or until garbage collection.
 - The cache cannot erase copies of a key that callers keep.
+- Historical key lookups (`getDataKey` and `getIndexKey`) serve cached entries until the configured TTL expires without re-querying the key store on each hit. If a historical key row is deleted or replaced in storage, cached processes continue serving the cached key until its TTL elapses.
