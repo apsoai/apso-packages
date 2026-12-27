@@ -904,4 +904,94 @@ describe('Field encryption backfill and verification', () => {
     expect(validRow.phoneBidx.startsWith('b1:1:')).toBe(true);
     expect(await subscriber.verifyBackfill('Profile')).toBe(0);
   });
+
+  it('validates and authenticates all rows in a batch before creating tenant keys', async () => {
+    const tenantAData = await keys.getCurrentDataKey('tenant-a');
+    const envelopeA = encryptValue('tenant-a secret', tenantAData.key, tenantAData.keyVersion);
+
+    // Earlier plaintext row 'a' + later v1:1 envelope row 'b' with no stored keys for tenant-b.
+    await insertRawNote({ id: 'a', tenantId: 'tenant-b', privateText: 'hello' });
+    await insertRawNote({ id: 'b', tenantId: 'tenant-b', privateText: envelopeA });
+    const wrapBeforeMissing = kms.wrapCalls;
+    const missingKeyErr = await caught(subscriber.backfillEntity('Note', { batchSize: 10 }));
+    expect(missingKeyErr).toBeInstanceOf(FieldEncryptionError);
+    expect((missingKeyErr as Error).message).toContain('key version not found');
+    expect(kms.wrapCalls).toBe(wrapBeforeMissing);
+    expect(await countKeyRows('data', 'tenant-b')).toBe(0);
+    expect(await countKeyRows('index', 'tenant-b')).toBe(0);
+    expect((await readRawNote('a')).privateText).toBe('hello');
+    expect((await readRawNote('b')).privateText).toBe(envelopeA);
+
+    // Earlier plaintext row 'a' + later malformed envelope row 'b' with no stored keys for tenant-b.
+    await source.query(`DELETE FROM ${schema}.notes`);
+    await insertRawNote({ id: 'a', tenantId: 'tenant-b', privateText: 'hello' });
+    await insertRawNote({ id: 'b', tenantId: 'tenant-b', privateText: 'v1:1:bad:bad:bad' });
+    const wrapBeforeMalformed = kms.wrapCalls;
+    const malformedErr = await caught(subscriber.backfillEntity('Note', { batchSize: 10 }));
+    expect(malformedErr).toBeInstanceOf(FieldEncryptionError);
+    expect((malformedErr as Error).message).toContain('malformed envelope');
+    expect(kms.wrapCalls).toBe(wrapBeforeMalformed);
+    expect(await countKeyRows('data', 'tenant-b')).toBe(0);
+    expect(await countKeyRows('index', 'tenant-b')).toBe(0);
+    expect((await readRawNote('a')).privateText).toBe('hello');
+
+    // Cross-tenant batch: earlier plaintext row for tenant-x + later malformed row for tenant-y.
+    await source.query(`DELETE FROM ${schema}.notes`);
+    await insertRawNote({ id: 'a', tenantId: 'tenant-x', privateText: 'hello' });
+    await insertRawNote({ id: 'b', tenantId: 'tenant-y', privateText: 'v1:1:bad:bad:bad' });
+    const wrapBeforeCross = kms.wrapCalls;
+    const crossErr = await caught(subscriber.backfillEntity('Note', { batchSize: 10 }));
+    expect(crossErr).toBeInstanceOf(FieldEncryptionError);
+    expect((crossErr as Error).message).toContain('malformed envelope');
+    expect(kms.wrapCalls).toBe(wrapBeforeCross);
+    expect(await countKeyRows('data', 'tenant-x')).toBe(0);
+    expect(await countKeyRows('index', 'tenant-x')).toBe(0);
+    expect(await countKeyRows('data', 'tenant-y')).toBe(0);
+    expect(await countKeyRows('index', 'tenant-y')).toBe(0);
+
+    // Earlier plaintext row 'a' + later foreign envelope row 'b' when tenant-b has data key v1 without an index key.
+    const tenantBData = await keys.getCurrentDataKey('tenant-b');
+    const envelopeB = encryptValue('tenant-b secret', tenantBData.key, tenantBData.keyVersion);
+    await source.query(`DELETE FROM ${schema}.notes`);
+    await insertRawNote({ id: 'a', tenantId: 'tenant-b', privateText: 'hello' });
+    await insertRawNote({ id: 'b', tenantId: 'tenant-b', privateText: envelopeA });
+    const wrapBeforeForeign = kms.wrapCalls;
+    const foreignErr = await caught(subscriber.backfillEntity('Note', { batchSize: 10 }));
+    expect(foreignErr).toBeInstanceOf(FieldEncryptionError);
+    expect((foreignErr as Error).message).toContain('authentication failed');
+    expect(kms.wrapCalls).toBe(wrapBeforeForeign);
+    expect(await countKeyRows('index', 'tenant-b')).toBe(0);
+    expect((await readRawNote('a')).privateText).toBe('hello');
+
+    // Earlier valid encrypted row 'a' needing an index key + later foreign envelope row 'b'.
+    await source.query(`DELETE FROM ${schema}.notes`);
+    await insertRawNote({ id: 'a', tenantId: 'tenant-b', privateText: envelopeB });
+    await insertRawNote({ id: 'b', tenantId: 'tenant-b', privateText: envelopeA });
+    const wrapBeforeEncForeign = kms.wrapCalls;
+    const encForeignErr = await caught(subscriber.backfillEntity('Note', { batchSize: 10 }));
+    expect(encForeignErr).toBeInstanceOf(FieldEncryptionError);
+    expect((encForeignErr as Error).message).toContain('authentication failed');
+    expect(kms.wrapCalls).toBe(wrapBeforeEncForeign);
+    expect(await countKeyRows('index', 'tenant-b')).toBe(0);
+
+    // Positive check: earlier plaintext row 'a' + later valid encrypted row 'b' with missing index key.
+    await source.query(`DELETE FROM ${schema}.notes`);
+    await insertRawNote({ id: 'a', tenantId: 'tenant-b', privateText: 'hello' });
+    await insertRawNote({ id: 'b', tenantId: 'tenant-b', privateText: envelopeB });
+    const wrapBeforeValid = kms.wrapCalls;
+    expect(await subscriber.backfillEntity('Note', { batchSize: 10 })).toEqual({
+      scanned: 2,
+      updated: 2,
+      batches: 1,
+    });
+    expect(kms.wrapCalls).toBe(wrapBeforeValid + 1);
+    expect(await readKeyVersions('index', 'tenant-b')).toEqual([1]);
+    const rawA = await readRawNote('a');
+    const rawB = await readRawNote('b');
+    expect(rawA.privateText?.startsWith('v1:1:')).toBe(true);
+    expect(rawA.privateText_bidx?.startsWith('b1:1:')).toBe(true);
+    expect(rawB.privateText).toBe(envelopeB);
+    expect(rawB.privateText_bidx?.startsWith('b1:1:')).toBe(true);
+    expect(await subscriber.verifyBackfill('Note')).toBe(0);
+  });
 });

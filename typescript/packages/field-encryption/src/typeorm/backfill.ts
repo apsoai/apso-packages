@@ -60,6 +60,20 @@ interface EnvelopeRewrite extends IndexedField {
   currentIndexVersion: number | undefined;
 }
 
+interface PreparedRow {
+  row: ObjectLiteral;
+  tenantId: string;
+  plaintextFields: PlaintextUpdate[];
+  envelopeFields: EnvelopeCandidate[];
+}
+
+interface AuthenticatedRow {
+  row: ObjectLiteral;
+  tenantId: string;
+  plaintextFields: PlaintextUpdate[];
+  pendingRewrites: EnvelopeRewrite[];
+}
+
 const VERIFY_BATCH_SIZE = 500;
 const BLIND_INDEX_FORMAT = 'b1';
 const BLIND_INDEX_HEX = /^[0-9a-f]{64}$/;
@@ -336,13 +350,11 @@ function setUpdateValue(values: ObjectLiteral, column: Column, value: string): v
   target[column.propertyName] = value;
 }
 
-async function planRowUpdate(
-  driver: DataSource['driver'],
+function validateRow(
   spec: RawBatchSpec,
   entity: BackfillProtectedEntity,
   row: ObjectLiteral,
-  batchKeys: BatchKeyCache,
-): Promise<PlannedUpdate | undefined> {
+): PreparedRow | undefined {
   const plaintextFields: PlaintextUpdate[] = [];
   const envelopeFields: EnvelopeCandidate[] = [];
   let tenantId: string | undefined;
@@ -352,7 +364,7 @@ async function planRowUpdate(
     return tenantId;
   };
 
-  // Phase 1: Validate every non-null field on the row before any key lookup or creation.
+  // Validate every non-null field on the row before any key lookup or creation.
   for (let idx = 0; idx < entity.fields.length; idx += 1) {
     const field = entity.fields[idx];
     const aliases = spec.fieldAliases[idx];
@@ -375,23 +387,28 @@ async function planRowUpdate(
   }
 
   if (plaintextFields.length === 0 && envelopeFields.length === 0) return undefined;
-  const rowTenantId = getTenantId();
+  return { row, tenantId: getTenantId(), plaintextFields, envelopeFields };
+}
 
-  // Phase 2: Authenticate every encrypted field that needs work before key creation.
+async function authenticateRow(
+  prepared: PreparedRow,
+  batchKeys: BatchKeyCache,
+): Promise<AuthenticatedRow | undefined> {
+  // Authenticate every encrypted field that needs work before key creation.
   const pendingRewrites: EnvelopeRewrite[] = [];
-  for (const entry of envelopeFields) {
-    const currentDataVersion = await batchKeys.getCurrentDataVersion(rowTenantId);
+  for (const entry of prepared.envelopeFields) {
+    const currentDataVersion = await batchKeys.getCurrentDataVersion(prepared.tenantId);
     const needsEnvelope = currentDataVersion === undefined || entry.envelopeVersion !== currentDataVersion;
     let currentIndexVersion: number | undefined;
     let needsIndex = false;
     if (entry.field.index && entry.aliases.indexAlias) {
-      currentIndexVersion = await batchKeys.getCurrentIndexVersion(rowTenantId);
-      const bidxVersion = parseBlindIndexVersion(row[entry.aliases.indexAlias]);
+      currentIndexVersion = await batchKeys.getCurrentIndexVersion(prepared.tenantId);
+      const bidxVersion = parseBlindIndexVersion(prepared.row[entry.aliases.indexAlias]);
       needsIndex = currentIndexVersion === undefined || bidxVersion !== currentIndexVersion;
     }
     if (!needsEnvelope && !needsIndex) continue;
 
-    const oldDataKey = await batchKeys.getDataKeyForVersion(rowTenantId, entry.envelopeVersion);
+    const oldDataKey = await batchKeys.getDataKeyForVersion(prepared.tenantId, entry.envelopeVersion);
     const plaintext = decryptValue(entry.rawValue, oldDataKey);
     if (needsEnvelope && currentDataVersion === undefined) {
       throw new FieldEncryptionError('key version not found');
@@ -408,25 +425,38 @@ async function planRowUpdate(
     });
   }
 
-  if (plaintextFields.length === 0 && pendingRewrites.length === 0) return undefined;
+  if (prepared.plaintextFields.length === 0 && pendingRewrites.length === 0) return undefined;
+  return {
+    row: prepared.row,
+    tenantId: prepared.tenantId,
+    plaintextFields: prepared.plaintextFields,
+    pendingRewrites,
+  };
+}
 
-  // Phase 3: Create missing keys only after the full row passes validation and authentication.
+async function buildRowUpdate(
+  driver: DataSource['driver'],
+  spec: RawBatchSpec,
+  entity: BackfillProtectedEntity,
+  ready: AuthenticatedRow,
+  batchKeys: BatchKeyCache,
+): Promise<PlannedUpdate> {
   const values: ObjectLiteral = {};
   const touchedIndexes: number[] = [];
 
-  for (const entry of plaintextFields) {
-    const dataKey = await batchKeys.getOrCreateCurrentDataKey(rowTenantId);
+  for (const entry of ready.plaintextFields) {
+    const dataKey = await batchKeys.getOrCreateCurrentDataKey(ready.tenantId);
     setUpdateValue(values, entry.field.column, encryptValue(entry.rawValue, dataKey.key, dataKey.keyVersion));
     if (entry.field.index) {
-      const indexKey = await batchKeys.getOrCreateCurrentIndexKey(rowTenantId);
+      const indexKey = await batchKeys.getOrCreateCurrentIndexKey(ready.tenantId);
       setUpdateValue(values, entry.field.index, blindIndex(entry.rawValue, indexKey.key, indexKey.keyVersion));
     }
     touchedIndexes.push(entry.idx);
   }
 
-  for (const entry of pendingRewrites) {
+  for (const entry of ready.pendingRewrites) {
     if (entry.needsEnvelope && entry.currentDataVersion !== undefined) {
-      const nextDataKey = await batchKeys.getDataKeyForVersion(rowTenantId, entry.currentDataVersion);
+      const nextDataKey = await batchKeys.getDataKeyForVersion(ready.tenantId, entry.currentDataVersion);
       setUpdateValue(
         values,
         entry.field.column,
@@ -436,10 +466,10 @@ async function planRowUpdate(
     if (entry.needsIndex && entry.field.index) {
       const nextIndexKey = entry.currentIndexVersion !== undefined
         ? {
-          key: await batchKeys.getIndexKeyForVersion(rowTenantId, entry.currentIndexVersion),
+          key: await batchKeys.getIndexKeyForVersion(ready.tenantId, entry.currentIndexVersion),
           keyVersion: entry.currentIndexVersion,
         }
-        : await batchKeys.getOrCreateCurrentIndexKey(rowTenantId);
+        : await batchKeys.getOrCreateCurrentIndexKey(ready.tenantId);
       setUpdateValue(
         values,
         entry.field.index,
@@ -451,7 +481,7 @@ async function planRowUpdate(
 
   return {
     values,
-    conditions: buildUpdateConditions(driver, spec, entity, row, touchedIndexes),
+    conditions: buildUpdateConditions(driver, spec, entity, ready.row, touchedIndexes),
   };
 }
 
@@ -483,9 +513,23 @@ export async function runBackfillEntity(
     const updates: PlannedUpdate[] = [];
     const batchKeys = new BatchKeyCache(keys);
     try {
+      // Phase 1: Validate every row in the batch before any key lookup or creation.
+      const preparedRows: PreparedRow[] = [];
       for (const row of rows) {
-        const planned = await planRowUpdate(dataSource.driver, spec, entity, row, batchKeys);
-        if (planned) updates.push(planned);
+        const prepared = validateRow(spec, entity, row);
+        if (prepared) preparedRows.push(prepared);
+      }
+
+      // Phase 2: Authenticate every encrypted field in the batch before any key creation.
+      const readyRows: AuthenticatedRow[] = [];
+      for (const prepared of preparedRows) {
+        const ready = await authenticateRow(prepared, batchKeys);
+        if (ready) readyRows.push(ready);
+      }
+
+      // Phase 3: Create missing keys after the full batch passes validation and authentication.
+      for (const ready of readyRows) {
+        updates.push(await buildRowUpdate(dataSource.driver, spec, entity, ready, batchKeys));
       }
     } finally {
       batchKeys.zeroAll();
