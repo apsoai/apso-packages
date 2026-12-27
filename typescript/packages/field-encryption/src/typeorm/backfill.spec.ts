@@ -52,6 +52,32 @@ interface TransformedTenantNote {
   privateText: string | null;
 }
 
+class EmbeddedDetails {
+  label = 'default-label';
+  secret: string | null = null;
+  secret_bidx: string | null = null;
+}
+
+interface EmbeddedNote {
+  id: string;
+  tenantId: string;
+  details: EmbeddedDetails;
+}
+
+interface NestedInner {
+  secret: string | null;
+}
+
+interface NestedOuter {
+  inner: NestedInner;
+}
+
+interface NestedEmbeddedNote {
+  id: string;
+  tenantId: string;
+  outer: NestedOuter;
+}
+
 const NoteEntity = new EntitySchema<Note>({
   name: 'Note',
   tableName: 'notes',
@@ -113,6 +139,55 @@ const TransformedTenantNoteEntity = new EntitySchema<TransformedTenantNote>({
   },
 });
 
+const EmbeddedDetailsSchema = new EntitySchema<EmbeddedDetails>({
+  name: 'EmbeddedDetails',
+  target: EmbeddedDetails,
+  columns: {
+    label: { type: 'text' },
+    secret: { type: 'text', nullable: true },
+    secret_bidx: { type: 'text', nullable: true },
+  },
+});
+
+const EmbeddedNoteEntity = new EntitySchema<EmbeddedNote>({
+  name: 'EmbeddedNote',
+  tableName: 'embedded_notes',
+  columns: {
+    id: { type: 'text', primary: true },
+    tenantId: { type: 'text', name: 'tenant_id' },
+  },
+  embeddeds: {
+    details: { schema: EmbeddedDetailsSchema, prefix: 'details_' },
+  },
+});
+
+const NestedInnerSchema = new EntitySchema<NestedInner>({
+  name: 'NestedInner',
+  columns: {
+    secret: { type: 'text', nullable: true },
+  },
+});
+
+const NestedOuterSchema = new EntitySchema<NestedOuter>({
+  name: 'NestedOuter',
+  columns: {},
+  embeddeds: {
+    inner: { schema: NestedInnerSchema, prefix: 'inner_' },
+  },
+});
+
+const NestedEmbeddedNoteEntity = new EntitySchema<NestedEmbeddedNote>({
+  name: 'NestedEmbeddedNote',
+  tableName: 'nested_embedded_notes',
+  columns: {
+    id: { type: 'text', primary: true },
+    tenantId: { type: 'text', name: 'tenant_id' },
+  },
+  embeddeds: {
+    outer: { schema: NestedOuterSchema, prefix: 'outer_' },
+  },
+});
+
 const manifest = {
   Note: { tenantColumn: 'tenantId', fields: [{ field: 'privateText', blindIndex: true }] },
   Profile: {
@@ -124,6 +199,8 @@ const manifest = {
   },
   CompositeNote: { tenantColumn: 'tenantId', fields: [{ field: 'privateText', blindIndex: true }] },
   TransformedTenantNote: { tenantColumn: 'tenantId', fields: [{ field: 'privateText' }] },
+  EmbeddedNote: { tenantColumn: 'tenantId', fields: [{ field: 'secret', blindIndex: true }] },
+  NestedEmbeddedNote: { tenantColumn: 'tenantId', fields: [{ field: 'secret' }] },
 } satisfies FieldEncryptionManifest;
 
 class BackfillKmsSpy implements KmsProvider {
@@ -173,6 +250,8 @@ describe('Field encryption backfill and verification', () => {
   let notes: Repository<Note>;
   let compositeNotes: Repository<CompositeNote>;
   let transformedNotes: Repository<TransformedTenantNote>;
+  let embeddedNotes: Repository<EmbeddedNote>;
+  let nestedEmbeddedNotes: Repository<NestedEmbeddedNote>;
   let store: TypeOrmTenantKeyStore;
   let kms: BackfillKmsSpy;
   let keys: TenantKeyService;
@@ -244,18 +323,28 @@ describe('Field encryption backfill and verification', () => {
       schema,
       installExtensions: false,
       uuidExtension: 'pgcrypto',
-      entities: [NoteEntity, ProfileEntity, CompositeNoteEntity, TransformedTenantNoteEntity, ...TENANT_KEY_ENTITIES],
+      entities: [
+        NoteEntity,
+        ProfileEntity,
+        CompositeNoteEntity,
+        TransformedTenantNoteEntity,
+        EmbeddedNoteEntity,
+        NestedEmbeddedNoteEntity,
+        ...TENANT_KEY_ENTITIES,
+      ],
       synchronize: true,
     } as DataSourceOptions).initialize();
     notes = source.getRepository(NoteEntity);
     compositeNotes = source.getRepository(CompositeNoteEntity);
     transformedNotes = source.getRepository(TransformedTenantNoteEntity);
+    embeddedNotes = source.getRepository(EmbeddedNoteEntity);
+    nestedEmbeddedNotes = source.getRepository(NestedEmbeddedNoteEntity);
     store = new TypeOrmTenantKeyStore(source);
   });
 
   beforeEach(async () => {
     await source.query(
-      `TRUNCATE TABLE ${schema}.notes, ${schema}.profiles, ${schema}.composite_notes, ${schema}.transformed_tenant_notes, ${schema}.organization_data_keys, ${schema}.organization_index_keys`,
+      `TRUNCATE TABLE ${schema}.notes, ${schema}.profiles, ${schema}.composite_notes, ${schema}.transformed_tenant_notes, ${schema}.embedded_notes, ${schema}.nested_embedded_notes, ${schema}.organization_data_keys, ${schema}.organization_index_keys`,
     );
     kms = new BackfillKmsSpy();
     await createApp({ cacheTtlMs: 60000 });
@@ -680,5 +769,139 @@ describe('Field encryption backfill and verification', () => {
     expect(nonStringVerifyErr).toBeInstanceOf(FieldEncryptionError);
     expect((nonStringVerifyErr as Error).message).toContain('An encrypted field must contain a string or null');
     expect(realGetRawMany).toBeDefined();
+  });
+
+  it('updates embedded and nested embedded protected columns without overwriting sibling fields', async () => {
+    await source.query(
+      `INSERT INTO ${schema}.embedded_notes (id, tenant_id, "details_Label", "details_Secret", "details_Secret_bidx")
+       VALUES ('emb-1', 'tenant-a', 'keep-me', 'embedded secret', NULL)`,
+    );
+    await source.query(
+      `INSERT INTO ${schema}.nested_embedded_notes (id, tenant_id, "outer_inner_Secret")
+       VALUES ('nest-1', 'tenant-a', 'nested secret')`,
+    );
+
+    expect(await subscriber.verifyBackfill('EmbeddedNote')).toBe(1);
+    expect(await subscriber.backfillEntity('EmbeddedNote', { batchSize: 10 })).toEqual({
+      scanned: 1,
+      updated: 1,
+      batches: 1,
+    });
+
+    const [rawEmb] = await source.query(
+      `SELECT "details_Label" AS label, "details_Secret" AS secret, "details_Secret_bidx" AS bidx
+       FROM ${schema}.embedded_notes WHERE id = 'emb-1'`,
+    );
+    expect(rawEmb.label).toBe('keep-me');
+    expect(rawEmb.secret.startsWith('v1:1:')).toBe(true);
+    expect(rawEmb.bidx.startsWith('b1:1:')).toBe(true);
+    const loadedEmb = await embeddedNotes.findOneByOrFail({ id: 'emb-1' });
+    expect(loadedEmb.details.label).toBe('keep-me');
+    expect(loadedEmb.details.secret).toBe('embedded secret');
+    expect(await subscriber.verifyBackfill('EmbeddedNote')).toBe(0);
+
+    expect(await subscriber.verifyBackfill('NestedEmbeddedNote')).toBe(1);
+    expect(await subscriber.backfillEntity('NestedEmbeddedNote', { batchSize: 10 })).toEqual({
+      scanned: 1,
+      updated: 1,
+      batches: 1,
+    });
+    const [rawNest] = await source.query(
+      `SELECT "outer_inner_Secret" AS secret FROM ${schema}.nested_embedded_notes WHERE id = 'nest-1'`,
+    );
+    expect(rawNest.secret.startsWith('v1:1:')).toBe(true);
+    const loadedNest = await nestedEmbeddedNotes.findOneByOrFail({ id: 'nest-1' });
+    expect(loadedNest.outer.inner.secret).toBe('nested secret');
+    expect(await subscriber.verifyBackfill('NestedEmbeddedNote')).toBe(0);
+  });
+
+  it('validates and authenticates all fields on a row before creating tenant keys', async () => {
+    const tenantAData = await keys.getCurrentDataKey('tenant-a');
+    const envelopeA = encryptValue('tenant-a secret', tenantAData.key, tenantAData.keyVersion);
+
+    // Earlier plaintext field + later malformed envelope with no stored keys.
+    await source.query(
+      `INSERT INTO ${schema}.profiles (id, tenant_id, email, email_bidx, phone, phone_bidx)
+       VALUES ('pf-malformed', 'tenant-no-key', 'a@example.com', NULL, 'v1:1:bad:bad:bad', NULL)`,
+    );
+    const wrapBeforeMalformed = kms.wrapCalls;
+    const malformedErr = await caught(subscriber.backfillEntity('Profile', { batchSize: 10 }));
+    expect(malformedErr).toBeInstanceOf(FieldEncryptionError);
+    expect((malformedErr as Error).message).toContain('malformed envelope');
+    expect(kms.wrapCalls).toBe(wrapBeforeMalformed);
+    expect(await countKeyRows('data', 'tenant-no-key')).toBe(0);
+    expect(await countKeyRows('index', 'tenant-no-key')).toBe(0);
+    const [malformedRow] = await source.query(`SELECT email, phone FROM ${schema}.profiles WHERE id = 'pf-malformed'`);
+    expect(malformedRow).toEqual({ email: 'a@example.com', phone: 'v1:1:bad:bad:bad' });
+
+    // Earlier plaintext field + later v1:1 envelope with no stored keys.
+    await source.query(`DELETE FROM ${schema}.profiles WHERE id = 'pf-malformed'`);
+    await source.query(
+      `INSERT INTO ${schema}.profiles (id, tenant_id, email, email_bidx, phone, phone_bidx)
+       VALUES ('pf-missing-key', 'tenant-no-key', 'a@example.com', NULL, $1, NULL)`,
+      [envelopeA],
+    );
+    const wrapBeforeMissing = kms.wrapCalls;
+    const missingKeyErr = await caught(subscriber.backfillEntity('Profile', { batchSize: 10 }));
+    expect(missingKeyErr).toBeInstanceOf(FieldEncryptionError);
+    expect((missingKeyErr as Error).message).toContain('key version not found');
+    expect(kms.wrapCalls).toBe(wrapBeforeMissing);
+    expect(await countKeyRows('data', 'tenant-no-key')).toBe(0);
+    expect(await countKeyRows('index', 'tenant-no-key')).toBe(0);
+
+    // Earlier plaintext field + later foreign envelope when tenant-b has data key v1 and no index key.
+    const tenantBData = await keys.getCurrentDataKey('tenant-b');
+    const envelopeB = encryptValue('tenant-b secret', tenantBData.key, tenantBData.keyVersion);
+    await source.query(`DELETE FROM ${schema}.profiles WHERE id = 'pf-missing-key'`);
+    await source.query(
+      `INSERT INTO ${schema}.profiles (id, tenant_id, email, email_bidx, phone, phone_bidx)
+       VALUES ('pf-foreign', 'tenant-b', 'a@example.com', NULL, $1, NULL)`,
+      [envelopeA],
+    );
+    const wrapBeforeForeign = kms.wrapCalls;
+    const foreignErr = await caught(subscriber.backfillEntity('Profile', { batchSize: 10 }));
+    expect(foreignErr).toBeInstanceOf(FieldEncryptionError);
+    expect((foreignErr as Error).message).toContain('authentication failed');
+    expect(kms.wrapCalls).toBe(wrapBeforeForeign);
+    expect(await countKeyRows('index', 'tenant-b')).toBe(0);
+
+    // Earlier valid encrypted field needing an index key + later foreign envelope.
+    await source.query(`DELETE FROM ${schema}.profiles WHERE id = 'pf-foreign'`);
+    await source.query(
+      `INSERT INTO ${schema}.profiles (id, tenant_id, email, email_bidx, phone, phone_bidx)
+       VALUES ('pf-enc-then-foreign', 'tenant-b', $1, NULL, $2, NULL)`,
+      [envelopeB, envelopeA],
+    );
+    const wrapBeforeEncForeign = kms.wrapCalls;
+    const encForeignErr = await caught(subscriber.backfillEntity('Profile', { batchSize: 10 }));
+    expect(encForeignErr).toBeInstanceOf(FieldEncryptionError);
+    expect((encForeignErr as Error).message).toContain('authentication failed');
+    expect(kms.wrapCalls).toBe(wrapBeforeEncForeign);
+    expect(await countKeyRows('index', 'tenant-b')).toBe(0);
+
+    // Positive check: earlier plaintext field + later valid encrypted field with missing index key.
+    await source.query(`DELETE FROM ${schema}.profiles WHERE id = 'pf-enc-then-foreign'`);
+    await source.query(
+      `INSERT INTO ${schema}.profiles (id, tenant_id, email, email_bidx, phone, phone_bidx)
+       VALUES ('pf-valid-mixed', 'tenant-b', 'a@example.com', NULL, $1, NULL)`,
+      [envelopeB],
+    );
+    const wrapBeforeValid = kms.wrapCalls;
+    expect(await subscriber.backfillEntity('Profile', { batchSize: 10 })).toEqual({
+      scanned: 1,
+      updated: 1,
+      batches: 1,
+    });
+    expect(kms.wrapCalls).toBe(wrapBeforeValid + 1);
+    expect(await readKeyVersions('index', 'tenant-b')).toEqual([1]);
+    const [validRow] = await source.query(
+      `SELECT email, email_bidx AS "emailBidx", phone, phone_bidx AS "phoneBidx"
+       FROM ${schema}.profiles WHERE id = 'pf-valid-mixed'`,
+    );
+    expect(validRow.email.startsWith('v1:1:')).toBe(true);
+    expect(validRow.emailBidx.startsWith('b1:1:')).toBe(true);
+    expect(validRow.phone).toBe(envelopeB);
+    expect(validRow.phoneBidx.startsWith('b1:1:')).toBe(true);
+    expect(await subscriber.verifyBackfill('Profile')).toBe(0);
   });
 });

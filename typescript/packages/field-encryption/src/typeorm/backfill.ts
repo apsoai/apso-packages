@@ -37,6 +37,29 @@ interface PlannedUpdate {
   conditions: WhereCondition[];
 }
 
+interface IndexedField {
+  idx: number;
+  field: BackfillProtectedField;
+  aliases: RawBatchSpec['fieldAliases'][number];
+}
+
+interface PlaintextUpdate extends IndexedField {
+  rawValue: string;
+}
+
+interface EnvelopeCandidate extends IndexedField {
+  rawValue: string;
+  envelopeVersion: number;
+}
+
+interface EnvelopeRewrite extends IndexedField {
+  plaintext: string;
+  needsEnvelope: boolean;
+  needsIndex: boolean;
+  currentDataVersion: number | undefined;
+  currentIndexVersion: number | undefined;
+}
+
 const VERIFY_BATCH_SIZE = 500;
 const BLIND_INDEX_FORMAT = 'b1';
 const BLIND_INDEX_HEX = /^[0-9a-f]{64}$/;
@@ -296,6 +319,23 @@ function buildUpdateConditions(
   return conditions;
 }
 
+function setUpdateValue(values: ObjectLiteral, column: Column, value: string): void {
+  const parents = column.embeddedMetadata?.parentPropertyNames;
+  if (!parents || parents.length === 0) {
+    values[column.propertyName] = value;
+    return;
+  }
+  // Build plain nested objects so TypeORM does not invoke embedded constructors with default values.
+  let target: ObjectLiteral = values;
+  for (const parent of parents) {
+    if (!Object.prototype.hasOwnProperty.call(target, parent) || !target[parent] || typeof target[parent] !== 'object') {
+      target[parent] = {};
+    }
+    target = target[parent] as ObjectLiteral;
+  }
+  target[column.propertyName] = value;
+}
+
 async function planRowUpdate(
   driver: DataSource['driver'],
   spec: RawBatchSpec,
@@ -303,8 +343,8 @@ async function planRowUpdate(
   row: ObjectLiteral,
   batchKeys: BatchKeyCache,
 ): Promise<PlannedUpdate | undefined> {
-  const values: ObjectLiteral = {};
-  const touchedIndexes: number[] = [];
+  const plaintextFields: PlaintextUpdate[] = [];
+  const envelopeFields: EnvelopeCandidate[] = [];
   let tenantId: string | undefined;
 
   const getTenantId = (): string => {
@@ -312,6 +352,7 @@ async function planRowUpdate(
     return tenantId;
   };
 
+  // Phase 1: Validate every non-null field on the row before any key lookup or creation.
   for (let idx = 0; idx < entity.fields.length; idx += 1) {
     const field = entity.fields[idx];
     const aliases = spec.fieldAliases[idx];
@@ -321,55 +362,93 @@ async function planRowUpdate(
       throw new FieldEncryptionError('An encrypted field must contain a string or null');
     }
 
-    const rowTenantId = getTenantId();
+    getTenantId();
     const parsed = parseEnvelope(rawValue);
     if (!parsed.ok) {
       if (parsed.error === 'malformed envelope') {
         throw new FieldEncryptionError('malformed envelope');
       }
-      // Legacy plaintext: encrypt with the current data key and compute the blind index.
-      const dataKey = await batchKeys.getOrCreateCurrentDataKey(rowTenantId);
-      values[field.column.propertyName] = encryptValue(rawValue, dataKey.key, dataKey.keyVersion);
-      if (field.index) {
-        const indexKey = await batchKeys.getOrCreateCurrentIndexKey(rowTenantId);
-        values[field.index.propertyName] = blindIndex(rawValue, indexKey.key, indexKey.keyVersion);
-      }
-      touchedIndexes.push(idx);
+      plaintextFields.push({ idx, field, aliases, rawValue });
       continue;
     }
+    envelopeFields.push({ idx, field, aliases, rawValue, envelopeVersion: parsed.envelope.keyVersion });
+  }
 
+  if (plaintextFields.length === 0 && envelopeFields.length === 0) return undefined;
+  const rowTenantId = getTenantId();
+
+  // Phase 2: Authenticate every encrypted field that needs work before key creation.
+  const pendingRewrites: EnvelopeRewrite[] = [];
+  for (const entry of envelopeFields) {
     const currentDataVersion = await batchKeys.getCurrentDataVersion(rowTenantId);
-    const needsEnvelope = currentDataVersion === undefined || parsed.envelope.keyVersion !== currentDataVersion;
+    const needsEnvelope = currentDataVersion === undefined || entry.envelopeVersion !== currentDataVersion;
     let currentIndexVersion: number | undefined;
     let needsIndex = false;
-    if (field.index && aliases.indexAlias) {
+    if (entry.field.index && entry.aliases.indexAlias) {
       currentIndexVersion = await batchKeys.getCurrentIndexVersion(rowTenantId);
-      const bidxVersion = parseBlindIndexVersion(row[aliases.indexAlias]);
+      const bidxVersion = parseBlindIndexVersion(row[entry.aliases.indexAlias]);
       needsIndex = currentIndexVersion === undefined || bidxVersion !== currentIndexVersion;
     }
     if (!needsEnvelope && !needsIndex) continue;
 
-    // Fetch and decrypt using the envelope version before creating any new key.
-    const oldDataKey = await batchKeys.getDataKeyForVersion(rowTenantId, parsed.envelope.keyVersion);
-    const plaintext = decryptValue(rawValue, oldDataKey);
-
-    if (needsEnvelope) {
-      if (currentDataVersion === undefined) {
-        throw new FieldEncryptionError('key version not found');
-      }
-      const nextDataKey = await batchKeys.getDataKeyForVersion(rowTenantId, currentDataVersion);
-      values[field.column.propertyName] = encryptValue(plaintext, nextDataKey, currentDataVersion);
+    const oldDataKey = await batchKeys.getDataKeyForVersion(rowTenantId, entry.envelopeVersion);
+    const plaintext = decryptValue(entry.rawValue, oldDataKey);
+    if (needsEnvelope && currentDataVersion === undefined) {
+      throw new FieldEncryptionError('key version not found');
     }
-    if (needsIndex && field.index) {
-      const nextIndexKey = currentIndexVersion !== undefined
-        ? { key: await batchKeys.getIndexKeyForVersion(rowTenantId, currentIndexVersion), keyVersion: currentIndexVersion }
-        : await batchKeys.getOrCreateCurrentIndexKey(rowTenantId);
-      values[field.index.propertyName] = blindIndex(plaintext, nextIndexKey.key, nextIndexKey.keyVersion);
-    }
-    touchedIndexes.push(idx);
+    pendingRewrites.push({
+      idx: entry.idx,
+      field: entry.field,
+      aliases: entry.aliases,
+      plaintext,
+      needsEnvelope,
+      needsIndex,
+      currentDataVersion,
+      currentIndexVersion,
+    });
   }
 
-  if (touchedIndexes.length === 0) return undefined;
+  if (plaintextFields.length === 0 && pendingRewrites.length === 0) return undefined;
+
+  // Phase 3: Create missing keys only after the full row passes validation and authentication.
+  const values: ObjectLiteral = {};
+  const touchedIndexes: number[] = [];
+
+  for (const entry of plaintextFields) {
+    const dataKey = await batchKeys.getOrCreateCurrentDataKey(rowTenantId);
+    setUpdateValue(values, entry.field.column, encryptValue(entry.rawValue, dataKey.key, dataKey.keyVersion));
+    if (entry.field.index) {
+      const indexKey = await batchKeys.getOrCreateCurrentIndexKey(rowTenantId);
+      setUpdateValue(values, entry.field.index, blindIndex(entry.rawValue, indexKey.key, indexKey.keyVersion));
+    }
+    touchedIndexes.push(entry.idx);
+  }
+
+  for (const entry of pendingRewrites) {
+    if (entry.needsEnvelope && entry.currentDataVersion !== undefined) {
+      const nextDataKey = await batchKeys.getDataKeyForVersion(rowTenantId, entry.currentDataVersion);
+      setUpdateValue(
+        values,
+        entry.field.column,
+        encryptValue(entry.plaintext, nextDataKey, entry.currentDataVersion),
+      );
+    }
+    if (entry.needsIndex && entry.field.index) {
+      const nextIndexKey = entry.currentIndexVersion !== undefined
+        ? {
+          key: await batchKeys.getIndexKeyForVersion(rowTenantId, entry.currentIndexVersion),
+          keyVersion: entry.currentIndexVersion,
+        }
+        : await batchKeys.getOrCreateCurrentIndexKey(rowTenantId);
+      setUpdateValue(
+        values,
+        entry.field.index,
+        blindIndex(entry.plaintext, nextIndexKey.key, nextIndexKey.keyVersion),
+      );
+    }
+    touchedIndexes.push(entry.idx);
+  }
+
   return {
     values,
     conditions: buildUpdateConditions(driver, spec, entity, row, touchedIndexes),
