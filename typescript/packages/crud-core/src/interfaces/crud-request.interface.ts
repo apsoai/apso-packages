@@ -117,6 +117,13 @@ export interface ParsedRequestParams {
    */
   dialect?: 'nestjsx' | 'postgrest';
   /**
+   * PostgREST root column selection intent emitted by `@apso/postgrest-request`.
+   * `'wildcard'` marks top-level `*`; `'none'` marks an embed-only selection
+   * with no root columns; `undefined` marks a default read or a request whose
+   * explicit `fields` list is non-empty.
+   */
+  rootSelect?: 'wildcard' | 'none';
+  /**
    * PostgREST `select=alias:column` renames, keyed by the real column name.
    * The engine renames the corresponding output key from `column` to `alias`
    * on the root row. Only the PostgREST parser sets this (#57).

@@ -1,7 +1,12 @@
 # PostgREST projection correction
 
-Explicit PostgREST selections now omit unrequested hydration keys in root and nested responses. Restrictions and persisted fields still apply.
+Explicit PostgREST selections omit unrequested hydration keys in root and nested responses while preserving entity prototypes and computed properties on default and wildcard reads. Restrictions (`query.exclude`, `select: false`, `query.join[path].allow`, and `query.persist` precedence) still apply.
 
-Candidate versions are `@apso/crud@1.5.0`, `@apso/crud-core@1.3.0`, `@apso/crud-request@1.0.4`, `@apso/crud-typeorm@1.5.0`. The `@apso/postgrest-request` candidate manifest declares version `1.2.0`. CLI integration requires published releases of both `@apso/crud-typeorm` and `@apso/postgrest-request` containing this correction. The parser must preserve the raw root selection and empty scalar selections for nested embeds, which the service uses to remove unrequested columns. Updating only `@apso/crud-typeorm` while retaining an older parser leaves embed-only projections incomplete. The candidate versions do not identify available releases containing these fixes.
+Root selection intent now travels on `parsed.rootSelect` (`'wildcard' | 'none' | undefined`) in `@apso/crud-core` rather than on raw `req.query.select`. `@apso/postgrest-request` no longer copies `query.select` onto `req.query`, while continuing to emit empty scalar selections (`select: []`) for nested embeds containing only embeds.
 
-Publish all four CRUD packages together at the same release version under the repository procedure. The release version remains pending. Publication is outside this change.
+`@apso/crud-core`, `@apso/postgrest-request`, and `@apso/crud-typeorm` must be released and upgraded together. Mixed versions are incompatible:
+
+- A newer `@apso/postgrest-request` omits `req.query.select`, so an older `@apso/crud-typeorm` treats embed-only selections (for example `select=author(name)`) as default reads and exposes root columns.
+- An older `@apso/postgrest-request` omits `parsed.rootSelect`, so a newer `@apso/crud-typeorm` treats wildcard-plus-embed selections (for example `select=*,author(name)`) as embed-only and drops root columns.
+
+Release versions and publication are handled separately through the repository release procedure and are outside this change.
