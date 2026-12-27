@@ -1,5 +1,6 @@
+import { LessThan } from 'typeorm';
 import type { DataSource } from 'typeorm';
-import { TenantKeyKind, TenantKeyRecord, TenantKeyStore } from '../tenant-key-store';
+import { TenantKeyKind, TenantKeyPairInsert, TenantKeyRecord, TenantKeyStore } from '../tenant-key-store';
 import {
   DATA_KEY_UNIQUE_INDEX,
   INDEX_KEY_UNIQUE_INDEX,
@@ -39,6 +40,18 @@ export class TypeOrmTenantKeyStore implements TenantKeyStore {
     return toRecord(row);
   }
 
+  async findPrevious(
+    kind: TenantKeyKind,
+    tenantId: string,
+    beforeVersion: number,
+  ): Promise<TenantKeyRecord | undefined> {
+    const row = await this.repository(kind).findOne({
+      where: { tenantId, keyVersion: LessThan(beforeVersion) },
+      order: { keyVersion: 'DESC' },
+    });
+    return toRecord(row);
+  }
+
   async insert(
     kind: TenantKeyKind,
     row: { tenantId: string; keyVersion: number; wrappedKey: string },
@@ -48,6 +61,38 @@ export class TypeOrmTenantKeyStore implements TenantKeyStore {
       return 'inserted';
     } catch (err) {
       if (isUniqueViolationOf(err, kind === 'data' ? DATA_KEY_UNIQUE_INDEX : INDEX_KEY_UNIQUE_INDEX)) return 'conflict';
+      throw err;
+    }
+  }
+
+  async insertPair(pair: TenantKeyPairInsert): Promise<'inserted' | 'conflict'> {
+    let conflict = false;
+    try {
+      await this.dataSource.transaction(async (manager) => {
+        try {
+          await manager.getRepository(OrganizationDataKey).insert({
+            tenantId: pair.data.tenantId,
+            keyVersion: pair.data.keyVersion,
+            wrappedKey: pair.data.wrappedKey,
+          });
+        } catch (err) {
+          if (isUniqueViolationOf(err, DATA_KEY_UNIQUE_INDEX)) conflict = true;
+          throw err;
+        }
+        try {
+          await manager.getRepository(OrganizationIndexKey).insert({
+            tenantId: pair.index.tenantId,
+            keyVersion: pair.index.keyVersion,
+            wrappedKey: pair.index.wrappedKey,
+          });
+        } catch (err) {
+          if (isUniqueViolationOf(err, INDEX_KEY_UNIQUE_INDEX)) conflict = true;
+          throw err;
+        }
+      });
+      return 'inserted';
+    } catch (err) {
+      if (conflict) return 'conflict';
       throw err;
     }
   }
