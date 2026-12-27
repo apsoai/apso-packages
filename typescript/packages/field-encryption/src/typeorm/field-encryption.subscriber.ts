@@ -13,7 +13,8 @@ import { blindIndex } from '../blind-index';
 import { decryptValue, encryptValue, isEncrypted } from '../envelope';
 import { FieldEncryptionError } from '../errors';
 import type { FieldEncryptionEntity, FieldEncryptionManifest } from '../manifest';
-import type { TenantKeyService } from '../tenant-key-service';
+import type { RotatedTenantKeys, TenantKeyService } from '../tenant-key-service';
+import { assertString } from '../validation';
 
 type Column = EntityMetadata['columns'][number];
 
@@ -107,10 +108,30 @@ export class FieldEncryptionSubscriber implements EntitySubscriberInterface<Obje
   }
 
   async blindIndexFor(tenantId: string, entity: string, field: string, value: string): Promise<string> {
-    const config = this.namedEntities.get(entity)?.fields.find(entry => entry.column.propertyName === field);
-    if (!config?.index) throw new FieldEncryptionError('The field has no configured blind index');
+    this.resolveBlindIndexField(entity, field);
     const { key, keyVersion } = await this.keys.getCurrentIndexKey(tenantId);
     return blindIndex(value, key, keyVersion);
+  }
+
+  async blindIndexesFor(tenantId: string, entity: string, field: string, value: string): Promise<string[]> {
+    this.resolveBlindIndexField(entity, field);
+    assertString(value, 'value');
+    const keys = await this.keys.getLookupIndexKeys(tenantId);
+    try {
+      return keys.map(({ key, keyVersion }) => blindIndex(value, key, keyVersion));
+    } finally {
+      for (const { key } of keys) key.fill(0);
+    }
+  }
+
+  rotateTenantKey(tenantId: string): Promise<RotatedTenantKeys> {
+    return this.keys.rotateTenantKey(tenantId);
+  }
+
+  private resolveBlindIndexField(entity: string, field: string): ProtectedField {
+    const config = this.namedEntities.get(entity)?.fields.find(entry => entry.column.propertyName === field);
+    if (!config?.index) throw new FieldEncryptionError('The field has no configured blind index');
+    return config;
   }
 
   async beforeInsert(event: InsertEvent<ObjectLiteral>): Promise<void> {

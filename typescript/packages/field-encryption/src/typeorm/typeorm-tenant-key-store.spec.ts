@@ -1,4 +1,4 @@
-import { DataSource } from 'typeorm';
+import { DataSource, LessThan } from 'typeorm';
 import { OrganizationDataKey, OrganizationIndexKey } from './organization-key.entities';
 import { TypeOrmTenantKeyStore } from './typeorm-tenant-key-store';
 
@@ -8,24 +8,51 @@ interface Call {
   args: unknown[];
 }
 
-function fakeDataSource(behavior: { findOne?: unknown; insertError?: unknown } = {}) {
+function fakeDataSource(behavior: {
+  findOne?: unknown;
+  insertError?: unknown;
+  insertErrors?: Map<unknown, unknown>;
+} = {}) {
   const calls: Call[] = [];
+  let rolledBack = false;
+  let committed = false;
+  const makeRepo = (entity: unknown) => ({
+    async findOne(...args: unknown[]) {
+      calls.push({ entity, method: 'findOne', args });
+      return behavior.findOne ?? null;
+    },
+    async insert(...args: unknown[]) {
+      calls.push({ entity, method: 'insert', args });
+      const entityError = behavior.insertErrors?.get(entity);
+      if (entityError) throw entityError;
+      if (behavior.insertError) throw behavior.insertError;
+      return { identifiers: [] };
+    },
+  });
   const dataSource = {
-    getRepository(entity: unknown) {
-      return {
-        async findOne(...args: unknown[]) {
-          calls.push({ entity, method: 'findOne', args });
-          return behavior.findOne ?? null;
-        },
-        async insert(...args: unknown[]) {
-          calls.push({ entity, method: 'insert', args });
-          if (behavior.insertError) throw behavior.insertError;
-          return { identifiers: [] };
-        },
-      };
+    getRepository: makeRepo,
+    async transaction<T>(cb: (manager: { getRepository: typeof makeRepo }) => Promise<T>): Promise<T> {
+      calls.push({ entity: null, method: 'transaction', args: [] });
+      try {
+        const result = await cb({ getRepository: makeRepo });
+        committed = true;
+        return result;
+      } catch (err) {
+        rolledBack = true;
+        throw err;
+      }
     },
   };
-  return { calls, dataSource: dataSource as unknown as DataSource };
+  return {
+    calls,
+    get rolledBack() {
+      return rolledBack;
+    },
+    get committed() {
+      return committed;
+    },
+    dataSource: dataSource as unknown as DataSource,
+  };
 }
 
 describe('TypeOrmTenantKeyStore', () => {
@@ -79,5 +106,75 @@ describe('TypeOrmTenantKeyStore', () => {
     });
     const crossed = fakeDataSource({ insertError: wrongTable });
     await expect(new TypeOrmTenantKeyStore(crossed.dataSource).insert('data', insertRow)).rejects.toBe(wrongTable);
+  });
+
+  it('finds the previous key version with LessThan and descending order', async () => {
+    const createdAt = new Date('2026-01-01T00:00:00Z');
+    const row = { id: 'p', tenantId: 'tenantA', keyVersion: 1, wrappedKey: 'ldk1:a:b:c', createdAt };
+    const { calls, dataSource } = fakeDataSource({ findOne: row });
+    const store = new TypeOrmTenantKeyStore(dataSource);
+
+    const previous = await store.findPrevious('index', 'tenantA', 3);
+    expect(calls[0].entity).toBe(OrganizationIndexKey);
+    expect(calls[0].args[0]).toEqual({
+      where: { tenantId: 'tenantA', keyVersion: LessThan(3) },
+      order: { keyVersion: 'DESC' },
+    });
+    expect(previous).toEqual({ tenantId: 'tenantA', keyVersion: 1, wrappedKey: 'ldk1:a:b:c', createdAt });
+
+    const empty = fakeDataSource();
+    expect(await new TypeOrmTenantKeyStore(empty.dataSource).findPrevious('data', 'tenantA', 2)).toBeUndefined();
+  });
+
+  it('inserts a key pair in one transaction and maps conflicts after rollback', async () => {
+    const pair = {
+      data: { tenantId: 'tenantA', keyVersion: 2, wrappedKey: 'ldk1:d:e:f' },
+      index: { tenantId: 'tenantA', keyVersion: 2, wrappedKey: 'ldk1:i:j:k' },
+    };
+
+    const ok = fakeDataSource();
+    expect(await new TypeOrmTenantKeyStore(ok.dataSource).insertPair(pair)).toBe('inserted');
+    expect(ok.committed).toBe(true);
+    expect(ok.rolledBack).toBe(false);
+    expect(ok.calls.map((c) => [c.method, c.entity])).toEqual([
+      ['transaction', null],
+      ['insert', OrganizationDataKey],
+      ['insert', OrganizationIndexKey],
+    ]);
+
+    const dataConflictError = Object.assign(new Error('duplicate data key'), {
+      driverError: { code: '23505', constraint: 'UQ_organization_data_keys_tenant_version' },
+    });
+    const dataConflict = fakeDataSource({
+      insertErrors: new Map([[OrganizationDataKey, dataConflictError]]),
+    });
+    expect(await new TypeOrmTenantKeyStore(dataConflict.dataSource).insertPair(pair)).toBe('conflict');
+    expect(dataConflict.rolledBack).toBe(true);
+
+    const indexConflictError = Object.assign(new Error('duplicate index key'), {
+      code: '23505',
+      constraint: 'UQ_organization_index_keys_tenant_version',
+    });
+    const indexConflict = fakeDataSource({
+      insertErrors: new Map([[OrganizationIndexKey, indexConflictError]]),
+    });
+    expect(await new TypeOrmTenantKeyStore(indexConflict.dataSource).insertPair(pair)).toBe('conflict');
+    expect(indexConflict.rolledBack).toBe(true);
+
+    const wrongConstraint = Object.assign(new Error('wrong constraint'), {
+      driverError: { code: '23505', constraint: 'UQ_organization_index_keys_tenant_version' },
+    });
+    const crossed = fakeDataSource({
+      insertErrors: new Map([[OrganizationDataKey, wrongConstraint]]),
+    });
+    await expect(new TypeOrmTenantKeyStore(crossed.dataSource).insertPair(pair)).rejects.toBe(wrongConstraint);
+    expect(crossed.rolledBack).toBe(true);
+
+    const dbError = new Error('connection terminated');
+    const failed = fakeDataSource({
+      insertErrors: new Map([[OrganizationIndexKey, dbError]]),
+    });
+    await expect(new TypeOrmTenantKeyStore(failed.dataSource).insertPair(pair)).rejects.toBe(dbError);
+    expect(failed.rolledBack).toBe(true);
   });
 });
