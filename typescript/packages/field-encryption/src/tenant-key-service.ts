@@ -86,6 +86,8 @@ export class TenantKeyService {
   private readonly keys: Nested<Map<number, CachedKey>> = new Map();
   /** kind, then tenant id: the current key version. */
   private readonly current: Nested<CachedCurrent> = new Map();
+  /** kind, then tenant id: highest current key version observed, kept across cache expiry. */
+  private readonly currentVersion: Nested<number> = new Map();
   /** kind, then tenant id: incremented when rotateTenantKey updates current. */
   private readonly currentEpoch: Nested<number> = new Map();
   private readonly pendingKeys: Nested<Map<number, Promise<Buffer>>> = new Map();
@@ -274,11 +276,14 @@ export class TenantKeyService {
   }
 
   private commitRotatedKind(kind: TenantKeyKind, tenantId: string, keyVersion: number, key: Buffer): void {
+    const highest = getNested(this.currentVersion, kind, tenantId) ?? 0;
+    if (keyVersion <= highest) {
+      this.remember(kind, tenantId, keyVersion, key, false);
+      return;
+    }
     setNested(this.currentEpoch, kind, tenantId, this.epochOf(kind, tenantId) + 1);
     deleteNested(this.pendingCurrent, kind, tenantId);
-    const existing = getNested(this.current, kind, tenantId);
-    const isCurrent = !existing || this.now() >= existing.expiresAt || keyVersion >= existing.keyVersion;
-    this.remember(kind, tenantId, keyVersion, key, isCurrent);
+    this.remember(kind, tenantId, keyVersion, key, true);
   }
 
   private async loadVersion(kind: TenantKeyKind, tenantId: string, keyVersion: number): Promise<Buffer> {
@@ -295,8 +300,12 @@ export class TenantKeyService {
     return key;
   }
 
-  /** Stores a private copy of the key. Does nothing when the cache is off. */
+  /** Stores a private copy of the key when the cache is on and records the highest current version seen. */
   private remember(kind: TenantKeyKind, tenantId: string, keyVersion: number, key: Buffer, isCurrent: boolean): void {
+    if (isCurrent) {
+      const highest = getNested(this.currentVersion, kind, tenantId) ?? 0;
+      if (keyVersion > highest) setNested(this.currentVersion, kind, tenantId, keyVersion);
+    }
     if (this.cacheTtlMs === 0) return;
     const expiresAt = this.now() + this.cacheTtlMs;
     let byVersion = getNested(this.keys, kind, tenantId);

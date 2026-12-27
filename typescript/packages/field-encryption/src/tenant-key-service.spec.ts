@@ -559,6 +559,190 @@ describe('TenantKeyService', () => {
     clock.t += 60000;
     expect((await instance2.getLookupIndexKeys('tenant-a')).map((k) => k.keyVersion)).toEqual([2, 1]);
   });
+
+  it('keeps version 3 current when a delayed conflict on version 2 finishes after TTL expiry', async () => {
+    const { kms, store, clock } = setup({ cacheTtlMs: 60000 });
+    await seed(kms, store, 'data', 'tenant-a', 1);
+    await seed(kms, store, 'index', 'tenant-a', 1);
+
+    let dataReads = 0;
+    let releaseReadBarrier!: () => void;
+    const readBarrier = new Promise<void>((resolve) => {
+      releaseReadBarrier = resolve;
+    });
+    let conflictInjected = false;
+    let signalPaused!: () => void;
+    const unwrapPaused = new Promise<void>((resolve) => {
+      signalPaused = resolve;
+    });
+    let releaseUnwrap!: () => void;
+    const unwrapReleased = new Promise<void>((resolve) => {
+      releaseUnwrap = resolve;
+    });
+    let pauseNextUnwrap = false;
+
+    const controlledStore: TenantKeyStore = {
+      findLatest: async (kind, tenantId) => {
+        const row = await store.findLatest(kind, tenantId);
+        if (kind === 'data' && tenantId === 'tenant-a' && dataReads < 2) {
+          dataReads += 1;
+          if (dataReads === 2) releaseReadBarrier();
+          await readBarrier;
+        }
+        return row;
+      },
+      findVersion: (kind, tenantId, keyVersion) => store.findVersion(kind, tenantId, keyVersion),
+      insert: (kind, row) => store.insert(kind, row),
+      findPrevious: (kind, tenantId, beforeVersion) => store.findPrevious(kind, tenantId, beforeVersion),
+      insertPair: async (pair) => {
+        const outcome = await store.insertPair(pair);
+        if (outcome === 'conflict' && !conflictInjected) {
+          conflictInjected = true;
+          pauseNextUnwrap = true;
+        }
+        return outcome;
+      },
+    };
+    const controlledKms: KmsProvider = {
+      wrapKey: (dataKey) => kms.wrapKey(dataKey),
+      unwrapKey: async (wrappedKey) => {
+        if (pauseNextUnwrap) {
+          pauseNextUnwrap = false;
+          signalPaused();
+          await unwrapReleased;
+        }
+        return kms.unwrapKey(wrappedKey);
+      },
+    };
+    const service = new TenantKeyService({ kms: controlledKms, store: controlledStore, cacheTtlMs: 60000, now: clock.now });
+
+    const r1 = service.rotateTenantKey('tenant-a');
+    const r2 = service.rotateTenantKey('tenant-a');
+    await unwrapPaused;
+    // Wait until the winning rotation finishes; whichever started second may have lost insertPair.
+    const firstDone = await Promise.race([r1, r2]);
+    expect(firstDone).toEqual({ dataKeyVersion: 2, indexKeyVersion: 2 });
+
+    expect(await service.rotateTenantKey('tenant-a')).toEqual({ dataKeyVersion: 3, indexKeyVersion: 3 });
+
+    clock.t += 60000;
+    releaseUnwrap();
+    expect(await Promise.all([r1, r2])).toEqual([
+      { dataKeyVersion: 2, indexKeyVersion: 2 },
+      { dataKeyVersion: 2, indexKeyVersion: 2 },
+    ]);
+
+    expect((await service.getCurrentDataKey('tenant-a')).keyVersion).toBe(3);
+    expect((await service.getCurrentIndexKey('tenant-a')).keyVersion).toBe(3);
+    expect((await service.getLookupIndexKeys('tenant-a')).map((k) => k.keyVersion)).toEqual([3, 2]);
+  });
+
+  it('does not downgrade or block an in-flight v3 reload when a delayed v2 conflict finishes after eviction', async () => {
+    const { kms, store, clock } = setup({ cacheTtlMs: 60000 });
+    await seed(kms, store, 'data', 'tenant-a', 1);
+    await seed(kms, store, 'index', 'tenant-a', 1);
+
+    let initialDataReads = 0;
+    let releaseReadBarrier!: () => void;
+    const readBarrier = new Promise<void>((resolve) => {
+      releaseReadBarrier = resolve;
+    });
+    let conflictInjected = false;
+    let pauseNextUnwrap = false;
+    let signalUnwrapPaused!: () => void;
+    const unwrapPaused = new Promise<void>((resolve) => {
+      signalUnwrapPaused = resolve;
+    });
+    let releaseUnwrap!: () => void;
+    const unwrapReleased = new Promise<void>((resolve) => {
+      releaseUnwrap = resolve;
+    });
+    let pauseReload = false;
+    let pausedReloads = 0;
+    let signalReloadPaused!: () => void;
+    const reloadPaused = new Promise<void>((resolve) => {
+      signalReloadPaused = resolve;
+    });
+    let releaseReload!: () => void;
+    const reloadReleased = new Promise<void>((resolve) => {
+      releaseReload = resolve;
+    });
+    let findLatestCalls = 0;
+
+    const controlledStore: TenantKeyStore = {
+      findLatest: async (kind, tenantId) => {
+        findLatestCalls += 1;
+        const row = await store.findLatest(kind, tenantId);
+        if (kind === 'data' && tenantId === 'tenant-a' && initialDataReads < 2) {
+          initialDataReads += 1;
+          if (initialDataReads === 2) releaseReadBarrier();
+          await readBarrier;
+        } else if (pauseReload && tenantId === 'tenant-a') {
+          pausedReloads += 1;
+          if (pausedReloads === 2) {
+            pauseReload = false;
+            signalReloadPaused();
+          }
+          await reloadReleased;
+        }
+        return row;
+      },
+      findVersion: (kind, tenantId, keyVersion) => store.findVersion(kind, tenantId, keyVersion),
+      insert: (kind, row) => store.insert(kind, row),
+      findPrevious: (kind, tenantId, beforeVersion) => store.findPrevious(kind, tenantId, beforeVersion),
+      insertPair: async (pair) => {
+        const outcome = await store.insertPair(pair);
+        if (outcome === 'conflict' && !conflictInjected) {
+          conflictInjected = true;
+          pauseNextUnwrap = true;
+        }
+        return outcome;
+      },
+    };
+    const controlledKms: KmsProvider = {
+      wrapKey: (dataKey) => kms.wrapKey(dataKey),
+      unwrapKey: async (wrappedKey) => {
+        if (pauseNextUnwrap) {
+          pauseNextUnwrap = false;
+          signalUnwrapPaused();
+          await unwrapReleased;
+        }
+        return kms.unwrapKey(wrappedKey);
+      },
+    };
+    const service = new TenantKeyService({ kms: controlledKms, store: controlledStore, cacheTtlMs: 60000, now: clock.now });
+
+    const r1 = service.rotateTenantKey('tenant-a');
+    const r2 = service.rotateTenantKey('tenant-a');
+    await unwrapPaused;
+    expect(await Promise.race([r1, r2])).toEqual({ dataKeyVersion: 2, indexKeyVersion: 2 });
+    expect(await service.rotateTenantKey('tenant-a')).toEqual({ dataKeyVersion: 3, indexKeyVersion: 3 });
+
+    clock.t += 60000;
+    pauseReload = true;
+    // Evicts expired v3 entries and starts in-flight loadCurrent calls for v3.
+    const reloadData = service.getCurrentDataKey('tenant-a');
+    const reloadIndex = service.getCurrentIndexKey('tenant-a');
+    await reloadPaused;
+
+    releaseUnwrap();
+    expect(await Promise.all([r1, r2])).toEqual([
+      { dataKeyVersion: 2, indexKeyVersion: 2 },
+      { dataKeyVersion: 2, indexKeyVersion: 2 },
+    ]);
+
+    releaseReload();
+    expect((await reloadData).keyVersion).toBe(3);
+    expect((await reloadIndex).keyVersion).toBe(3);
+
+    const findLatestAfterReload = findLatestCalls;
+    const unwrapAfterReload = kms.unwrapCalls.length;
+    expect((await service.getCurrentDataKey('tenant-a')).keyVersion).toBe(3);
+    expect((await service.getCurrentIndexKey('tenant-a')).keyVersion).toBe(3);
+    expect(findLatestCalls).toBe(findLatestAfterReload);
+    expect(kms.unwrapCalls).toHaveLength(unwrapAfterReload);
+    expect((await service.getLookupIndexKeys('tenant-a')).map((k) => k.keyVersion)).toEqual([3, 2]);
+  });
 });
 
 describe('InMemoryTenantKeyStore', () => {
