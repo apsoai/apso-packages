@@ -572,4 +572,23 @@ describe('PostgREST projection intent and default entity preservation (#178)', (
       spy.mockRestore();
     }
   });
+
+  it('omits select-false columns listed in join allow on eager and wildcard embeds', async () => {
+    const eagerSvc = makeService(Post178, { join: { author: { allow: ['name', 'internalNote'], eager: true } } });
+    const eagerRows: any = await eagerSvc.getMany(directRequest({ fields: [], join: [] }));
+    expect(eagerRows[0].author).toEqual({ name: 'Ada' });
+    expect(eagerRows[0].author).not.toHaveProperty('internalNote');
+
+    const wildcardSvc = makeService(Post178, { join: { author: { allow: ['name', 'internalNote'], eager: false } } });
+    const wildcardRow: any = await wildcardSvc.getOne(
+      directRequest({ fields: [], rootSelect: 'wildcard', join: [{ field: 'author' }] }, 10),
+    );
+    expect(wildcardRow.author).toEqual({ name: 'Ada' });
+    expect(wildcardRow.author).not.toHaveProperty('internalNote');
+
+    const onlyHiddenSvc = makeService(Post178, { join: { author: { allow: ['internalNote'], eager: true } } });
+    const onlyHiddenRow: any = await onlyHiddenSvc.getOne(directRequest({ fields: [], join: [] }, 10));
+    expect(onlyHiddenRow.author).toEqual({});
+    expect(onlyHiddenRow.author).not.toHaveProperty('internalNote');
+  });
 });

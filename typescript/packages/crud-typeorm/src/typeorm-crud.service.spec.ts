@@ -1708,5 +1708,24 @@ describe('embedded column paths (#120)', () => {
       expect(projected).toEqual([null, undefined, 'x', 42, { id: 1 }]);
       expect(({} as any).polluted).toBeUndefined();
     });
+
+    it('excludes select:false columns from join allow when no relation columns are requested', async () => {
+      const { svc, builder } = makeService({ join: { author: { allow: ['name', 'internalNote'], eager: true } } });
+      const author = Object.assign(new MockAuthor(), { id: 1, name: 'Ada', internalNote: 'leaked-by-addSelect' });
+      const row = Object.assign(new MockPost(), { id: 10, title: 'First', body: 'ok', author });
+      builder.getMany.mockResolvedValue([row]);
+
+      const eagerRows: any = await svc.getMany(req({ fields: [], join: [] }));
+      expect(eagerRows[0].author).toEqual({ name: 'Ada' });
+      expect(eagerRows[0].author).not.toHaveProperty('internalNote');
+
+      const author2 = Object.assign(new MockAuthor(), { id: 1, name: 'Ada', internalNote: 'leaked-by-addSelect' });
+      const row2 = Object.assign(new MockPost(), { id: 10, title: 'First', body: 'ok', author: author2 });
+      builder.getOne.mockResolvedValue(row2);
+
+      const wildcardRow: any = await svc.getOne(req({ fields: [], rootSelect: 'wildcard', join: [{ field: 'author' }] }));
+      expect(wildcardRow.author).toEqual({ name: 'Ada' });
+      expect(wildcardRow.author).not.toHaveProperty('internalNote');
+    });
   });
 });

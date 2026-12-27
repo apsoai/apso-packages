@@ -353,7 +353,10 @@ export class TypeOrmCrudService<T extends ObjectLiteral> implements CrudService<
         const childKeys = requested !== undefined
           ? (cfg.allow?.length ? requested.filter((column: string) => cfg.allow!.includes(column)) : requested)
           : cfg.allow?.length
-            ? [...cfg.allow]
+            ? childMeta.columns
+              .filter(column => column.isSelect !== false)
+              .map(column => column.propertyPath ?? column.propertyName)
+              .filter(column => cfg.allow!.includes(column))
             : nonSelectableColumns(childMeta);
         out[name] = project(out[name], child, childKeys, childExplicit, childMeta);
       }
