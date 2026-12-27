@@ -119,7 +119,7 @@ export class PostgrestRequestParser {
     params: any = {},
     authContext: { filter?: SearchCondition; or?: SearchCondition; persist?: Record<string, any> } = {},
   ): ParsedRequest {
-    const { fields, join, fieldAliases } = this.parseSelect(query.select);
+    const { fields, join, fieldAliases, rootSelect } = this.parseSelect(query.select);
     const sort = this.parseOrder(query.order);
     const { limit, offset } = this.parsePagination(query);
     const allConditions = this.parseFilters(query, params);
@@ -161,6 +161,7 @@ export class PostgrestRequestParser {
       paramsFilter: this.parseParams(params),
       authPersist: authContext.persist || undefined,
       dialect: 'postgrest',
+      rootSelect,
       fieldAliases: Object.keys(fieldAliases).length > 0 ? fieldAliases : undefined,
       search,
       filter: conditions,
@@ -189,8 +190,6 @@ export class PostgrestRequestParser {
     // `?limit=&offset=` query would paginate under nestjsx but not PostgREST.
     // PostgREST has no `page` param, so page is always derived from offset.
     const rawQuery: Record<string, any> = {};
-    // Preserve wildcard versus embed-only selection for response projection.
-    if (query.select !== undefined) rawQuery.select = query.select;
     if (query.limit !== undefined) rawQuery.limit = query.limit;
     if (query.offset !== undefined) rawQuery.offset = query.offset;
 
@@ -208,15 +207,34 @@ export class PostgrestRequestParser {
    * join-type hint is stripped (deferred to #54); the allowlist governs
    * access either way.
    */
-  private parseSelect(select: unknown): { fields: string[]; join: JoinCondition[]; fieldAliases: Record<string, string> } {
+  private parseSelect(select: unknown): {
+    fields: string[];
+    join: JoinCondition[];
+    fieldAliases: Record<string, string>;
+    rootSelect?: 'wildcard' | 'none';
+  } {
     if (typeof select !== 'string' || select.trim() === '') return { fields: [], join: [], fieldAliases: {} };
-    return this.parseSelectTree(select, '');
+    const { fields, join, fieldAliases, rootWildcard } = this.parseSelectTree(select, '');
+    const rootSelect = fields.length > 0
+      ? undefined
+      : rootWildcard
+        ? 'wildcard'
+        : join.length > 0
+          ? 'none'
+          : undefined;
+    return { fields, join, fieldAliases, rootSelect };
   }
 
-  private parseSelectTree(select: string, prefix: string): { fields: string[]; join: JoinCondition[]; fieldAliases: Record<string, string> } {
+  private parseSelectTree(select: string, prefix: string): {
+    fields: string[];
+    join: JoinCondition[];
+    fieldAliases: Record<string, string>;
+    rootWildcard: boolean;
+  } {
     const fields: string[] = [];
     const join: JoinCondition[] = [];
     const fieldAliases: Record<string, string> = {};
+    let rootWildcard = false;
     for (const raw of this.splitTopLevel(select)) {
       const tok = raw.trim();
       if (tok === '') continue;
@@ -231,7 +249,10 @@ export class PostgrestRequestParser {
         // plain column, or an `alias:column` rename (the column is what we select).
         const parts = tok.split(':');
         const col = parts[parts.length - 1].trim();
-        if (col === '*') continue; // `*` = all columns → no explicit field
+        if (col === '*') {
+          if (prefix === '') rootWildcard = true;
+          continue; // `*` = all columns → no explicit field
+        }
         if (parts.length > 2 || !/^\w+$/.test(col)) throw new RequestQueryException(`Invalid column in select: '${tok}'`);
         fields.push(col);
         // `alias:column` renames the OUTPUT key: PostgREST returns the row
@@ -267,7 +288,7 @@ export class PostgrestRequestParser {
         join.push(...sub.join);
       }
     }
-    return { fields, join, fieldAliases };
+    return { fields, join, fieldAliases, rootWildcard };
   }
 
   /**

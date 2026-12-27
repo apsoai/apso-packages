@@ -1540,4 +1540,192 @@ describe('embedded column paths (#120)', () => {
       expect(body).toEqual({ a: { b: { keep: true } } });
     });
   });
+
+  describe('PostgREST projection defense-in-depth (#178)', () => {
+    class MockAuthor {
+      id!: number;
+      name!: string;
+      internalNote = 'note';
+      profile?: { bio: string };
+      get label() {
+        return `${this.name}!`;
+      }
+    }
+
+    class MockPost {
+      id!: number;
+      title!: string;
+      body!: string;
+      secret = 'init';
+      profile?: { displayName?: string; privateNote?: string } | null;
+      author?: MockAuthor;
+      comments?: { id: number; text: string }[];
+      get upperTitle() {
+        return this.title.toUpperCase();
+      }
+    }
+
+    const authorMetadata = {
+      name: 'MockAuthor',
+      columns: [
+        { propertyName: 'id', propertyPath: 'id', databaseName: 'id', isSelect: true },
+        { propertyName: 'name', propertyPath: 'name', databaseName: 'name', isSelect: true },
+        { propertyName: 'internalNote', propertyPath: 'internalNote', databaseName: 'internalNote', isSelect: false },
+      ],
+      primaryColumns: [{ propertyName: 'id', isGenerated: true }],
+      relations: [{ propertyName: 'profile', inverseEntityMetadata: { name: 'Profile', columns: [], primaryColumns: [], relations: [] } }],
+    };
+
+    const makeService = (queryOptions: Record<string, any> = {}) => {
+      const builder: any = {
+        select: jest.fn().mockReturnThis(),
+        addSelect: jest.fn().mockReturnThis(),
+        where: jest.fn().mockReturnThis(),
+        andWhere: jest.fn().mockReturnThis(),
+        orWhere: jest.fn().mockReturnThis(),
+        leftJoin: jest.fn().mockReturnThis(),
+        leftJoinAndSelect: jest.fn().mockReturnThis(),
+        innerJoin: jest.fn().mockReturnThis(),
+        innerJoinAndSelect: jest.fn().mockReturnThis(),
+        orderBy: jest.fn().mockReturnThis(),
+        addOrderBy: jest.fn().mockReturnThis(),
+        limit: jest.fn().mockReturnThis(),
+        offset: jest.fn().mockReturnThis(),
+        take: jest.fn().mockReturnThis(),
+        skip: jest.fn().mockReturnThis(),
+        escape: (value: string) => `"${value}"`,
+        getOne: jest.fn(),
+        getMany: jest.fn(),
+        getCount: jest.fn().mockResolvedValue(1),
+      };
+      const repo: any = {
+        target: MockPost,
+        createQueryBuilder: jest.fn().mockReturnValue(builder),
+        metadata: {
+          name: 'MockPost',
+          columns: [
+            { propertyName: 'id', propertyPath: 'id', databaseName: 'id', isSelect: true },
+            { propertyName: 'title', propertyPath: 'title', databaseName: 'title', isSelect: true },
+            { propertyName: 'body', propertyPath: 'body', databaseName: 'body', isSelect: true },
+            { propertyName: 'secret', propertyPath: 'secret', databaseName: 'secret', isSelect: false },
+            { propertyName: 'displayName', propertyPath: 'profile.displayName', databaseName: 'profileDisplayName', isSelect: true },
+            { propertyName: 'privateNote', propertyPath: 'profile.privateNote', databaseName: 'profilePrivateNote', isSelect: true },
+          ],
+          primaryColumns: [{ propertyName: 'id', isGenerated: true }],
+          relations: [
+            { propertyName: 'author', isManyToOne: true, isOneToOne: false, inverseEntityMetadata: authorMetadata },
+            { propertyName: 'comments', isManyToOne: false, isOneToOne: false, inverseEntityMetadata: { name: 'Comment', columns: [], primaryColumns: [], relations: [] } },
+          ],
+          findRelationWithPropertyPath: (name: string) =>
+            name === 'author' ? { propertyName: 'author', isManyToOne: true, isOneToOne: false, inverseEntityMetadata: authorMetadata } : undefined,
+        },
+      };
+      const svc = new TypeOrmCrudService<MockPost>(repo as Repository<MockPost>, { query: queryOptions });
+      return { svc, builder };
+    };
+
+    const req = (parsed: Partial<ParsedRequest['parsed']> = {}, query?: ParsedRequest['query']): ParsedRequest => ({
+      ...(query !== undefined ? { query } : {}),
+      options: {},
+      parsed: {
+        dialect: 'postgrest',
+        fields: [],
+        paramsFilter: [],
+        search: {},
+        filter: [],
+        or: [],
+        join: [],
+        sort: [],
+        limit: 20,
+        offset: 0,
+        page: 1,
+        cache: undefined as unknown as number,
+        ...parsed,
+      },
+    });
+
+    it('strips excluded columns that remain on a hydrated row while preserving the entity prototype', async () => {
+      const { svc, builder } = makeService({ exclude: ['body'] });
+      const row = Object.assign(new MockPost(), { id: 10, title: 'First', body: 'leaked' });
+      builder.getOne.mockResolvedValue(row);
+
+      const result: any = await svc.getOne(req({ fields: [], join: [] }));
+      expect(result).toBeInstanceOf(MockPost);
+      expect(result.upperTitle).toBe('FIRST');
+      expect(result).not.toHaveProperty('body');
+    });
+
+    it('strips select:false class or hook values on root and non-restricted child entities', async () => {
+      const { svc, builder } = makeService({ join: { author: { eager: false } } });
+      const author = Object.assign(new MockAuthor(), { id: 1, name: 'Ada', internalNote: 'from-hook' });
+      const row = Object.assign(new MockPost(), { id: 10, title: 'First', body: 'ok', secret: 'from-class', author });
+      builder.getOne.mockResolvedValue(row);
+
+      const result: any = await svc.getOne(req({ fields: [], rootSelect: 'wildcard', join: [{ field: 'author' }] }));
+      expect(result).toBeInstanceOf(MockPost);
+      expect(result).not.toHaveProperty('secret');
+      expect(result.author).toBeInstanceOf(MockAuthor);
+      expect(result.author.label).toBe('Ada!');
+      expect(result.author).not.toHaveProperty('internalNote');
+    });
+
+    it('strips unrequested relations including sortOnly relations left on hydrated rows', async () => {
+      const { svc, builder } = makeService({ join: { author: { eager: false } } });
+      const author = Object.assign(new MockAuthor(), { id: 1, name: 'Ada', profile: { bio: 'Bio' } });
+      const row = Object.assign(new MockPost(), {
+        id: 10,
+        title: 'First',
+        body: 'ok',
+        author,
+        comments: [{ id: 1, text: 'hi' }],
+      });
+      builder.getOne.mockResolvedValue(row);
+
+      const result: any = await svc.getOne(req({ fields: [], join: [{ field: 'author', sortOnly: true }] }));
+      expect(result).toBeInstanceOf(MockPost);
+      expect(result).not.toHaveProperty('author');
+      expect(result).not.toHaveProperty('comments');
+    });
+
+    it('deletes a nested embedded object only when excluding its leaf leaves it empty', async () => {
+      const { svc, builder } = makeService({ exclude: ['profile.privateNote'] });
+      const rowEmpty = Object.assign(new MockPost(), { id: 10, title: 'First', body: 'ok', profile: { privateNote: 'only' } });
+      const rowPartial = Object.assign(new MockPost(), { id: 11, title: 'Second', body: 'ok', profile: { displayName: 'Ada', privateNote: 'hidden' } });
+      const rowNull = Object.assign(new MockPost(), { id: 12, title: 'Third', body: 'ok', profile: null });
+      const rowAlreadyEmpty = Object.assign(new MockPost(), { id: 13, title: 'Fourth', body: 'ok', profile: {} });
+      builder.getMany.mockResolvedValue([rowEmpty, rowPartial, rowNull, rowAlreadyEmpty]);
+
+      const rows: any = await svc.getMany(req({ fields: [], rootSelect: 'wildcard', join: [] }));
+      expect(rows[0]).not.toHaveProperty('profile');
+      expect(rows[1].profile).toEqual({ displayName: 'Ada' });
+      expect(rows[2].profile).toBeNull();
+      expect(rows[3].profile).toEqual({});
+    });
+
+    it('handles null, undefined, primitives, and prototype-safe paths in projectPostgrest', () => {
+      const { svc } = makeService({ exclude: ['__proto__.polluted', 'profile.constructor', 'body'] });
+      const projected = (svc as any).projectPostgrest([null, undefined, 'x', 42, { id: 1, body: 'drop' }], req());
+      expect(projected).toEqual([null, undefined, 'x', 42, { id: 1 }]);
+      expect(({} as any).polluted).toBeUndefined();
+    });
+
+    it('excludes select:false columns from join allow when no relation columns are requested', async () => {
+      const { svc, builder } = makeService({ join: { author: { allow: ['name', 'internalNote'], eager: true } } });
+      const author = Object.assign(new MockAuthor(), { id: 1, name: 'Ada', internalNote: 'leaked-by-addSelect' });
+      const row = Object.assign(new MockPost(), { id: 10, title: 'First', body: 'ok', author });
+      builder.getMany.mockResolvedValue([row]);
+
+      const eagerRows: any = await svc.getMany(req({ fields: [], join: [] }));
+      expect(eagerRows[0].author).toEqual({ name: 'Ada' });
+      expect(eagerRows[0].author).not.toHaveProperty('internalNote');
+
+      const author2 = Object.assign(new MockAuthor(), { id: 1, name: 'Ada', internalNote: 'leaked-by-addSelect' });
+      const row2 = Object.assign(new MockPost(), { id: 10, title: 'First', body: 'ok', author: author2 });
+      builder.getOne.mockResolvedValue(row2);
+
+      const wildcardRow: any = await svc.getOne(req({ fields: [], rootSelect: 'wildcard', join: [{ field: 'author' }] }));
+      expect(wildcardRow.author).toEqual({ name: 'Ada' });
+      expect(wildcardRow.author).not.toHaveProperty('internalNote');
+    });
+  });
 });
