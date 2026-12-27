@@ -8,7 +8,6 @@ import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
-import { setAcceptedDialects } from '@apso/crud';
 import { buildApsoModule } from '../src/app-apso';
 import { createSeededDataSource } from '../src/datasource';
 
@@ -25,14 +24,12 @@ beforeAll(async () => {
   await ds.query(`UPDATE "${SCHEMA}"."posts" SET "views" = "views" WHERE "id" IN (1, 2)`);
   const mod = await Test.createTestingModule({ imports: [buildApsoModule(async () => ds)] }).compile();
   app = mod.createNestApplication();
-  setAcceptedDialects(['postgrest']);
   // Listen on 127.0.0.1, where supertest connects, so no other local process
   // that holds the same port number can answer (seen as a stray 401).
   await app.listen(0, '127.0.0.1');
 });
 
 afterAll(async () => {
-  setAcceptedDialects();
   for (const c of [() => app?.close(), () => ds?.destroy()]) {
     try {
       await c();

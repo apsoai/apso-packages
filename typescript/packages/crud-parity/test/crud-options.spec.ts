@@ -13,7 +13,6 @@ import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
-import { setAcceptedDialects } from '@apso/crud';
 import { buildApsoModule } from '../src/app-apso';
 import { createSeededDataSource } from '../src/datasource';
 import { Author, Post } from '../src/entities';
@@ -33,7 +32,6 @@ async function boot(schema: string, extra: Record<string, unknown> = {}): Promis
   const ds = await createSeededDataSource(schema, extra);
   const module = await Test.createTestingModule({ imports: [buildApsoModule(async () => ds)] }).compile();
   const app = module.createNestApplication();
-  setAcceptedDialects(['postgrest']);
   // Listen on 127.0.0.1, where supertest connects, so no other local process
   // that holds the same port number can answer (seen as a stray 401).
   await app.listen(0, '127.0.0.1');
@@ -43,7 +41,6 @@ async function boot(schema: string, extra: Record<string, unknown> = {}): Promis
 }
 
 afterAll(async () => {
-  setAcceptedDialects();
   for (const { app } of booted) await app.close();
   for (const { ds } of booted) if (ds.isInitialized) await ds.destroy();
 });

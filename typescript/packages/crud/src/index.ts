@@ -66,8 +66,7 @@ export {
   PARSED_CRUD_REQUEST_KEY,
 } from '@apso/crud-core';
 
-// NestJS interceptor + parsed-request decorators (moved here from
-// crud-request, which is now client-safe — #37).
+// NestJS interceptor + parsed-request decorators.
 export {
   CrudRequestInterceptor,
   extractParsedRequest,
@@ -75,23 +74,12 @@ export {
   ParsedCrudRequest,
 } from './crud-request.interceptor';
 
-// Re-export the client-safe parser from crud-request.
-export {
-  CrudRequestParser,
-  createRequestParser,
-  parseRequest,
-} from '@apso/crud-request';
-
-// Re-export the client-safe PostgREST parser (dual-dialect, #36).
+// Re-export the client-safe PostgREST parser.
 export {
   PostgrestRequestParser,
   createPostgrestParser,
   parsePostgrest,
 } from '@apso/postgrest-request';
-
-// Dialect detection used by the interceptor (#51).
-export { detectDialect, resolveDialect, setAcceptedDialects, ALL_DIALECTS } from './dialect';
-export type { Dialect } from './dialect';
 
 // Re-export TypeORM integration
 export { TypeOrmCrudService } from '@apso/crud-typeorm';

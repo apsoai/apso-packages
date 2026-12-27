@@ -17,7 +17,7 @@ import { Test } from '@nestjs/testing';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
-import { Crud, CrudAuth, setAcceptedDialects } from '@apso/crud';
+import { Crud, CrudAuth } from '@apso/crud';
 import { ApPostController, ApPostService, ApScopedPostController } from '../src/app-apso';
 import { POST_CRUD_QUERY, SCOPED_AUTH } from '../src/crud-config';
 import { createSeededDataSource } from '../src/datasource';
@@ -25,14 +25,14 @@ import { ALL_ENTITIES, Post } from '../src/entities';
 
 jest.setTimeout(180000);
 
-@Crud({ model: { type: Post }, query: POST_CRUD_QUERY, dialects: ['postgrest'] })
+@Crud({ model: { type: Post }, query: POST_CRUD_QUERY })
 @Controller('pg-posts')
 class PgPostController {
   constructor(public service: ApPostService) {}
 }
 
 // Reads and writes limited to authorId=1, PostgREST syntax only.
-@Crud({ model: { type: Post }, query: POST_CRUD_QUERY, dialects: ['postgrest'] })
+@Crud({ model: { type: Post }, query: POST_CRUD_QUERY })
 @CrudAuth(SCOPED_AUTH)
 @Controller('pg-scoped-posts')
 class PgScopedPostController {
@@ -59,14 +59,12 @@ beforeAll(async () => {
   class QueryNamesModule {}
   const mod = await Test.createTestingModule({ imports: [QueryNamesModule] }).compile();
   app = mod.createNestApplication();
-  setAcceptedDialects(['postgrest']);
   // Listen on the loopback address itself, so no other local server that
   // holds the same port number on 127.0.0.1 can answer these requests.
   await app.listen(0, '127.0.0.1');
 });
 
 afterAll(async () => {
-  setAcceptedDialects();
   for (const c of [() => app?.close(), () => ds?.destroy()]) {
     try {
       await c();

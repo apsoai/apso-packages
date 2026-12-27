@@ -7,7 +7,6 @@
 import 'reflect-metadata';
 import { INestApplication } from '@nestjs/common';
 import request from 'supertest';
-import { setAcceptedDialects } from '@apso/crud';
 import { bootApp } from './harness';
 import { AuthorController, ScopedAuthorController, AuthorService } from './controllers.apso';
 
@@ -18,7 +17,6 @@ beforeAll(async () => {
 });
 afterAll(async () => {
   await app?.close();
-  setAcceptedDialects();
 });
 
 describe('@apso/crud write responses on the PostgREST-only app', () => {
