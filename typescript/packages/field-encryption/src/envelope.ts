@@ -12,8 +12,9 @@ import {
 
 const FORMAT = 'v1';
 const ALGORITHM = 'aes-256-gcm';
+const RESERVED_PREFIX = /^v[0-9]+:/;
 
-export interface ParsedEnvelope {
+interface ParsedEnvelope {
   header: string;
   keyVersion: number;
   iv: Buffer;
@@ -21,9 +22,13 @@ export interface ParsedEnvelope {
   tag: Buffer;
 }
 
-export type ParseResult = { ok: true; envelope: ParsedEnvelope } | { ok: false; error: string };
+type ParseResult = { ok: true; envelope: ParsedEnvelope } | { ok: false; error: string };
 
-export function parseEnvelope(value: unknown): ParseResult {
+export type EnvelopeMetadataResult =
+  | { ok: true; keyVersion: number }
+  | { ok: false; error: string; reservedPrefix: boolean };
+
+function parseEnvelope(value: unknown): ParseResult {
   if (typeof value !== 'string') return { ok: false, error: 'unknown envelope format' };
   const parts = value.split(':');
   if (parts.length !== 5 || parts[0] !== FORMAT) {
@@ -82,4 +87,20 @@ export function isEncrypted(value: unknown): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Parses envelope metadata without decrypting. Flags strings that start with a
+ * reserved `v<digits>:` prefix so backfill rejects them instead of encrypting them.
+ */
+export function parseEnvelopeMetadata(value: unknown): EnvelopeMetadataResult {
+  const parsed = parseEnvelope(value);
+  if (parsed.ok) {
+    return { ok: true, keyVersion: parsed.envelope.keyVersion };
+  }
+  return {
+    ok: false,
+    error: parsed.error,
+    reservedPrefix: typeof value === 'string' && RESERVED_PREFIX.test(value),
+  };
 }

@@ -1394,10 +1394,10 @@ describe('TenantKeyService', () => {
     expect((await service.getCurrentDataKey('tenantA')).keyVersion).toBe(2);
   });
 
-  it('finds current data and index key versions without calling KMS or creating keys', async () => {
+  it('reads latest key versions and fresh current keys without cache or unnecessary KMS calls', async () => {
     const { kms, store, service } = setup({ cacheTtlMs: 60000 });
-    expect(await service.findCurrentDataKeyVersion('tenant-empty')).toBeUndefined();
-    expect(await service.findCurrentIndexKeyVersion('tenant-empty')).toBeUndefined();
+    expect(await service.getLatestDataKeyVersion('tenant-empty')).toBeUndefined();
+    expect(await service.getLatestIndexKeyVersion('tenant-empty')).toBeUndefined();
     expect(store.list('data', 'tenant-empty')).toHaveLength(0);
     expect(store.list('index', 'tenant-empty')).toHaveLength(0);
     expect(kms.wrapCalls).toBe(0);
@@ -1414,16 +1414,55 @@ describe('TenantKeyService', () => {
 
     const wrapAfterRotate = kms.wrapCalls;
     const unwrapAfterRotate = kms.unwrapCalls.length;
-    expect(await service.findCurrentDataKeyVersion('tenant-a')).toBe(2);
-    expect(await service.findCurrentIndexKeyVersion('tenant-a')).toBe(2);
+    expect(await service.getLatestDataKeyVersion('tenant-a')).toBe(2);
+    expect(await service.getLatestIndexKeyVersion('tenant-a')).toBe(2);
     expect(kms.wrapCalls).toBe(wrapAfterRotate);
     expect(kms.unwrapCalls).toHaveLength(unwrapAfterRotate);
     expect(wrapAfterRotate).toBeGreaterThan(wrapCallsBefore);
 
-    await expectReject(service.findCurrentDataKeyVersion(''), 'tenant id must be a non-empty string');
-    await expectReject(service.findCurrentDataKeyVersion(42 as unknown as string), 'tenant id must be a non-empty string');
-    await expectReject(service.findCurrentIndexKeyVersion(''), 'tenant id must be a non-empty string');
-    await expectReject(service.findCurrentIndexKeyVersion(null as unknown as string), 'tenant id must be a non-empty string');
+    // Fresh current keys bypass readCurrent and load the latest version from the store.
+    const freshData = await service.getFreshCurrentDataKey('tenant-a');
+    const freshIndex = await service.getFreshCurrentIndexKey('tenant-a');
+    expect(freshData.keyVersion).toBe(2);
+    expect(freshIndex.keyVersion).toBe(2);
+    freshData.key.fill(0);
+    freshIndex.key.fill(0);
+    // Caller buffer zeroing must not mutate cached keys.
+    expect((await service.getCurrentDataKey('tenant-a')).key.some((byte) => byte !== 0)).toBe(true);
+    expect((await service.getCurrentIndexKey('tenant-a')).key.some((byte) => byte !== 0)).toBe(true);
+
+    // When store rows disappear while cached, fresh current keys create new version 1 rows.
+    const savedRows = new InMemoryTenantKeyStore();
+    let cleared = false;
+    const deletableStore = {
+      findLatest: (kind: 'data' | 'index', tenantId: string) =>
+        cleared ? Promise.resolve(undefined) : savedRows.findLatest(kind, tenantId),
+      findVersion: (kind: 'data' | 'index', tenantId: string, keyVersion: number) =>
+        cleared ? Promise.resolve(undefined) : savedRows.findVersion(kind, tenantId, keyVersion),
+      insert: (kind: 'data' | 'index', row: { tenantId: string; keyVersion: number; wrappedKey: string }) => {
+        if (cleared) return Promise.resolve('inserted' as const);
+        return savedRows.insert(kind, row);
+      },
+    };
+    const cachedService = new TenantKeyService({ kms, store: deletableStore, cacheTtlMs: 60000 });
+    const initialData = await cachedService.getCurrentDataKey('tenant-gone');
+    const initialIndex = await cachedService.getCurrentIndexKey('tenant-gone');
+    expect(initialData.keyVersion).toBe(1);
+    expect(initialIndex.keyVersion).toBe(1);
+    cleared = true;
+    const recreatedData = await cachedService.getFreshCurrentDataKey('tenant-gone');
+    const recreatedIndex = await cachedService.getFreshCurrentIndexKey('tenant-gone');
+    expect(recreatedData.keyVersion).toBe(1);
+    expect(recreatedIndex.keyVersion).toBe(1);
+    expect(Buffer.compare(recreatedData.key, initialData.key)).not.toBe(0);
+    expect(Buffer.compare(recreatedIndex.key, initialIndex.key)).not.toBe(0);
+
+    await expectReject(service.getLatestDataKeyVersion(''), 'tenant id must be a non-empty string');
+    await expectReject(service.getLatestDataKeyVersion(42 as unknown as string), 'tenant id must be a non-empty string');
+    await expectReject(service.getLatestIndexKeyVersion(''), 'tenant id must be a non-empty string');
+    await expectReject(service.getLatestIndexKeyVersion(null as unknown as string), 'tenant id must be a non-empty string');
+    await expectReject(service.getFreshCurrentDataKey(''), 'tenant id must be a non-empty string');
+    await expectReject(service.getFreshCurrentIndexKey(''), 'tenant id must be a non-empty string');
   });
 });
 

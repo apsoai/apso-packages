@@ -16,13 +16,15 @@ import type { FieldEncryptionEntity, FieldEncryptionManifest } from '../manifest
 import type { RotatedTenantKeys, TenantKeyService } from '../tenant-key-service';
 import { assertString } from '../validation';
 import {
-  BackfillEntityOptions,
-  BackfillEntityResult,
+  BackfillOptions,
   BackfillProtectedEntity,
   BackfillProtectedField,
+  BackfillResult,
   runBackfillEntity,
   runVerifyBackfill,
 } from './backfill';
+
+export type { BackfillOptions, BackfillResult } from './backfill';
 
 type Column = EntityMetadata['columns'][number];
 type ProtectedField = BackfillProtectedField;
@@ -130,7 +132,7 @@ export class FieldEncryptionSubscriber implements EntitySubscriberInterface<Obje
     return this.keys.rotateTenantKey(tenantId);
   }
 
-  async backfillEntity(entity: string, options: BackfillEntityOptions): Promise<BackfillEntityResult> {
+  async backfillEntity(entity: string, options: BackfillOptions): Promise<BackfillResult> {
     const target = this.resolveBackfillEntity(entity);
     return runBackfillEntity(this.dataSource, target.metadata, target.config, this.keys, options);
   }

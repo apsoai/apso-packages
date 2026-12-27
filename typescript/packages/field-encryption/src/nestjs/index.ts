@@ -7,7 +7,7 @@ import { FieldEncryptionSubscriber } from '../typeorm/field-encryption.subscribe
 import { TypeOrmTenantKeyStore } from '../typeorm/typeorm-tenant-key-store';
 
 export { FieldEncryptionSubscriber };
-export type { BackfillEntityOptions, BackfillEntityResult } from '../typeorm/backfill';
+export type { BackfillOptions, BackfillResult } from '../typeorm/backfill';
 
 export interface FieldEncryptionModuleOptions {
   manifest: FieldEncryptionManifest;

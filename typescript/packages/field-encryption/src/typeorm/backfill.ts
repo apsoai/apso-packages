@@ -1,17 +1,16 @@
 import type { DataSource, EntityMetadata, ObjectLiteral } from 'typeorm';
-import { blindIndex } from '../blind-index';
-import { decryptValue, encryptValue, parseEnvelope } from '../envelope';
+import { blindIndex, getBlindIndexKeyVersion } from '../blind-index';
+import { decryptValue, encryptValue, parseEnvelopeMetadata } from '../envelope';
 import { FieldEncryptionError } from '../errors';
 import type { TenantKey, TenantKeyService } from '../tenant-key-service';
-import { isKeyVersionText } from '../validation';
 
 type Column = EntityMetadata['columns'][number];
 
-export interface BackfillEntityOptions {
+export interface BackfillOptions {
   batchSize: number;
 }
 
-export interface BackfillEntityResult {
+export interface BackfillResult {
   scanned: number;
   updated: number;
   batches: number;
@@ -27,14 +26,20 @@ export interface BackfillProtectedEntity {
   fields: BackfillProtectedField[];
 }
 
-interface WhereCondition {
-  clause: string;
-  params: ObjectLiteral;
+interface PrimaryKeySpec {
+  column: Column;
+  alias: string;
+  selectSuffix: string;
+  paramCast: string;
 }
 
-interface PlannedUpdate {
-  values: ObjectLiteral;
-  conditions: WhereCondition[];
+interface RawBatchSpec {
+  qualifiedTable: string;
+  pkSpecs: PrimaryKeySpec[];
+  tenantAlias: string;
+  fieldAliases: Array<{ valueAlias: string; indexAlias?: string }>;
+  selectSqlPrefix: string;
+  orderBySql: string;
 }
 
 interface IndexedField {
@@ -54,29 +59,59 @@ interface EnvelopeCandidate extends IndexedField {
 
 interface EnvelopeRewrite extends IndexedField {
   plaintext: string;
-  needsEnvelope: boolean;
+  needsEncrypt: boolean;
   needsIndex: boolean;
-  currentDataVersion: number | undefined;
-  currentIndexVersion: number | undefined;
 }
 
 interface PreparedRow {
   row: ObjectLiteral;
-  tenantId: string;
+  tenantId: string | undefined;
   plaintextFields: PlaintextUpdate[];
   envelopeFields: EnvelopeCandidate[];
+  staleNullFields: IndexedField[];
 }
 
 interface AuthenticatedRow {
   row: ObjectLiteral;
-  tenantId: string;
+  tenantId: string | undefined;
   plaintextFields: PlaintextUpdate[];
   pendingRewrites: EnvelopeRewrite[];
+  staleNullFields: IndexedField[];
 }
 
-const VERIFY_BATCH_SIZE = 500;
-const BLIND_INDEX_FORMAT = 'b1';
-const BLIND_INDEX_HEX = /^[0-9a-f]{64}$/;
+interface PlannedUpdate {
+  sql: string;
+  params: unknown[];
+}
+
+const DEFAULT_VERIFY_BATCH_SIZE = 500;
+
+const DIRECT_BIND_PK_TYPES = new Set([
+  'text',
+  'character varying',
+  'varchar',
+  'character',
+  'char',
+  'citext',
+  'uuid',
+  'integer',
+  'int',
+  'int4',
+  'smallint',
+  'int2',
+  'bigint',
+  'int8',
+  'numeric',
+  'decimal',
+]);
+
+const TEXT_CAST_PK_TYPES = new Map<string, string>([
+  ['timestamp', '::timestamp'],
+  ['timestamp without time zone', '::timestamp'],
+  ['timestamp with time zone', '::timestamptz'],
+  ['timestamptz', '::timestamptz'],
+  ['date', '::date'],
+]);
 
 function assertBatchSize(batchSize: unknown): asserts batchSize is number {
   if (typeof batchSize !== 'number' || !Number.isSafeInteger(batchSize) || batchSize < 1) {
@@ -87,9 +122,22 @@ function assertBatchSize(batchSize: unknown): asserts batchSize is number {
 function assertPrimaryColumns(metadata: EntityMetadata): Column[] {
   const pkColumns = metadata.primaryColumns;
   if (pkColumns.length === 0) {
-    throw new FieldEncryptionError('Field encryption backfill requires a primary key');
+    throw new FieldEncryptionError('Field encryption requires a primary key column');
   }
   return pkColumns;
+}
+
+function classifyPrimaryKey(driver: DataSource['driver'], column: Column, index: number): PrimaryKeySpec {
+  const normalized = driver.normalizeType(column).toLowerCase();
+  const alias = `pk_${index}`;
+  if (DIRECT_BIND_PK_TYPES.has(normalized)) {
+    return { column, alias, selectSuffix: '', paramCast: '' };
+  }
+  const paramCast = TEXT_CAST_PK_TYPES.get(normalized);
+  if (paramCast) {
+    return { column, alias, selectSuffix: '::text', paramCast };
+  }
+  throw new FieldEncryptionError('Unsupported primary key column type');
 }
 
 function readTenantValue(column: Column, raw: unknown): unknown {
@@ -112,46 +160,132 @@ function requireTenantId(column: Column, rawTenant: unknown): string {
   return value;
 }
 
-function parseBlindIndexVersion(value: unknown): number | undefined {
-  if (typeof value !== 'string') return undefined;
-  const parts = value.split(':');
-  if (parts.length !== 3 || parts[0] !== BLIND_INDEX_FORMAT) return undefined;
-  const [, version, hmac] = parts;
-  if (!isKeyVersionText(version) || !BLIND_INDEX_HEX.test(hmac)) return undefined;
-  return Number(version);
+function escapeIdentifier(driver: DataSource['driver'], identifier: string): string {
+  const escaped = driver.escape(identifier);
+  // TypeORM PostgresDriver.escape wraps with double quotes without doubling embedded quotes.
+  if (escaped === `"${identifier}"` && identifier.includes('"')) {
+    return `"${identifier.replace(/"/g, '""')}"`;
+  }
+  return escaped;
+}
+
+function createBatchSpec(
+  dataSource: DataSource,
+  metadata: EntityMetadata,
+  entity: BackfillProtectedEntity,
+): RawBatchSpec {
+  const driver = dataSource.driver;
+  const pkColumns = assertPrimaryColumns(metadata);
+  const pkSpecs = pkColumns.map((col, idx) => classifyPrimaryKey(driver, col, idx));
+  const schema = metadata.schema ?? (driver.options as { schema?: string }).schema;
+  // Never split metadata.tablePath on "." because schema or table names can hold periods or quotes.
+  const qualifiedTable = schema
+    ? `${escapeIdentifier(driver, schema)}.${escapeIdentifier(driver, metadata.tableName)}`
+    : escapeIdentifier(driver, metadata.tableName);
+
+  const tenantAlias = 'tenant';
+  const fieldAliases = entity.fields.map((field, idx) => ({
+    valueAlias: `f_${idx}`,
+    indexAlias: field.index ? `b_${idx}` : undefined,
+  }));
+
+  const selectItems: string[] = [];
+  for (const pk of pkSpecs) {
+    selectItems.push(`${escapeIdentifier(driver, pk.column.databaseName)}${pk.selectSuffix} AS ${escapeIdentifier(driver, pk.alias)}`);
+  }
+  selectItems.push(`${escapeIdentifier(driver, entity.tenant.databaseName)} AS ${escapeIdentifier(driver, tenantAlias)}`);
+  entity.fields.forEach((field, idx) => {
+    const aliases = fieldAliases[idx];
+    selectItems.push(`${escapeIdentifier(driver, field.column.databaseName)} AS ${escapeIdentifier(driver, aliases.valueAlias)}`);
+    if (field.index && aliases.indexAlias) {
+      selectItems.push(`${escapeIdentifier(driver, field.index.databaseName)} AS ${escapeIdentifier(driver, aliases.indexAlias)}`);
+    }
+  });
+
+  const orderBySql = pkSpecs.map((pk) => `${escapeIdentifier(driver, pk.column.databaseName)} ASC`).join(', ');
+  const selectSqlPrefix = `SELECT ${selectItems.join(', ')} FROM ${qualifiedTable}`;
+  return { qualifiedTable, pkSpecs, tenantAlias, fieldAliases, selectSqlPrefix, orderBySql };
+}
+
+async function fetchRawBatch(
+  dataSource: DataSource,
+  spec: RawBatchSpec,
+  batchSize: number,
+  cursor: unknown[] | undefined,
+): Promise<ObjectLiteral[]> {
+  const driver = dataSource.driver;
+  const params: unknown[] = [];
+  let whereSql = '';
+
+  if (cursor) {
+    if (spec.pkSpecs.length === 1) {
+      const pk = spec.pkSpecs[0];
+      params.push(cursor[0]);
+      whereSql = ` WHERE ${escapeIdentifier(driver, pk.column.databaseName)} > $1${pk.paramCast}`;
+    } else {
+      const lhs = spec.pkSpecs.map((pk) => escapeIdentifier(driver, pk.column.databaseName)).join(', ');
+      const rhs = spec.pkSpecs.map((pk, idx) => {
+        params.push(cursor[idx]);
+        return `$${params.length}${pk.paramCast}`;
+      }).join(', ');
+      whereSql = ` WHERE (${lhs}) > (${rhs})`;
+    }
+  }
+
+  params.push(batchSize);
+  const sql = `${spec.selectSqlPrefix}${whereSql} ORDER BY ${spec.orderBySql} LIMIT $${params.length}`;
+  // dataSource.query releases its QueryRunner before returning so no connection stays held across KMS calls.
+  return dataSource.query(sql, params);
+}
+
+function countReturnedRows(result: unknown): number {
+  if (!Array.isArray(result)) return 0;
+  if (result.length === 2 && Array.isArray(result[0]) && typeof result[1] === 'number') {
+    return result[1];
+  }
+  if (result.length === 2 && Array.isArray(result[0]) && (result[1] === undefined || result[1] === null)) {
+    return result[0].length;
+  }
+  return result.length;
 }
 
 class BatchKeyCache {
-  private readonly currentDataVersions = new Map<string, number | undefined>();
-  private readonly currentIndexVersions = new Map<string, number | undefined>();
-  private readonly currentDataKeys = new Map<string, TenantKey>();
-  private readonly currentIndexKeys = new Map<string, TenantKey>();
+  private readonly latestDataVersion = new Map<string, number | undefined>();
+  private readonly latestIndexVersion = new Map<string, number | undefined>();
   private readonly dataKeysByVersion = new Map<string, Map<number, Buffer>>();
   private readonly indexKeysByVersion = new Map<string, Map<number, Buffer>>();
+  private readonly trackedKeys: Buffer[] = [];
 
   constructor(private readonly keys: TenantKeyService) {}
 
-  async getCurrentDataVersion(tenantId: string): Promise<number | undefined> {
-    if (this.currentDataVersions.has(tenantId)) return this.currentDataVersions.get(tenantId);
-    const version = await this.keys.findCurrentDataKeyVersion(tenantId);
-    this.currentDataVersions.set(tenantId, version);
+  async getLatestDataVersion(tenantId: string): Promise<number | undefined> {
+    if (this.latestDataVersion.has(tenantId)) return this.latestDataVersion.get(tenantId);
+    return this.refreshLatestDataVersion(tenantId);
+  }
+
+  async refreshLatestDataVersion(tenantId: string): Promise<number | undefined> {
+    const version = await this.keys.getLatestDataKeyVersion(tenantId);
+    this.latestDataVersion.set(tenantId, version);
     return version;
   }
 
-  async getCurrentIndexVersion(tenantId: string): Promise<number | undefined> {
-    if (this.currentIndexVersions.has(tenantId)) return this.currentIndexVersions.get(tenantId);
-    const version = await this.keys.findCurrentIndexKeyVersion(tenantId);
-    this.currentIndexVersions.set(tenantId, version);
+  async getLatestIndexVersion(tenantId: string): Promise<number | undefined> {
+    if (this.latestIndexVersion.has(tenantId)) return this.latestIndexVersion.get(tenantId);
+    return this.refreshLatestIndexVersion(tenantId);
+  }
+
+  async refreshLatestIndexVersion(tenantId: string): Promise<number | undefined> {
+    const version = await this.keys.getLatestIndexKeyVersion(tenantId);
+    this.latestIndexVersion.set(tenantId, version);
     return version;
   }
 
   async getDataKeyForVersion(tenantId: string, version: number): Promise<Buffer> {
-    const current = this.currentDataKeys.get(tenantId);
-    if (current?.keyVersion === version) return current.key;
     let byVersion = this.dataKeysByVersion.get(tenantId);
     const existing = byVersion?.get(version);
     if (existing) return existing;
     const key = await this.keys.getDataKey(tenantId, version);
+    this.trackedKeys.push(key);
     if (!byVersion) {
       byVersion = new Map();
       this.dataKeysByVersion.set(tenantId, byVersion);
@@ -160,27 +294,12 @@ class BatchKeyCache {
     return key;
   }
 
-  async getOrCreateCurrentDataKey(tenantId: string): Promise<TenantKey> {
-    const currentVersion = await this.getCurrentDataVersion(tenantId);
-    if (currentVersion !== undefined) {
-      const key = await this.getDataKeyForVersion(tenantId, currentVersion);
-      return { key, keyVersion: currentVersion };
-    }
-    const existing = this.currentDataKeys.get(tenantId);
-    if (existing) return existing;
-    const created = await this.keys.getCurrentDataKey(tenantId);
-    this.currentDataKeys.set(tenantId, created);
-    this.currentDataVersions.set(tenantId, created.keyVersion);
-    return created;
-  }
-
   async getIndexKeyForVersion(tenantId: string, version: number): Promise<Buffer> {
-    const current = this.currentIndexKeys.get(tenantId);
-    if (current?.keyVersion === version) return current.key;
     let byVersion = this.indexKeysByVersion.get(tenantId);
     const existing = byVersion?.get(version);
     if (existing) return existing;
     const key = await this.keys.getIndexKey(tenantId, version);
+    this.trackedKeys.push(key);
     if (!byVersion) {
       byVersion = new Map();
       this.indexKeysByVersion.set(tenantId, byVersion);
@@ -189,165 +308,50 @@ class BatchKeyCache {
     return key;
   }
 
-  async getOrCreateCurrentIndexKey(tenantId: string): Promise<TenantKey> {
-    const currentVersion = await this.getCurrentIndexVersion(tenantId);
-    if (currentVersion !== undefined) {
-      const key = await this.getIndexKeyForVersion(tenantId, currentVersion);
-      return { key, keyVersion: currentVersion };
+  async getOrCreateCurrentDataKey(tenantId: string): Promise<TenantKey> {
+    const version = await this.getLatestDataVersion(tenantId);
+    if (version !== undefined) {
+      const key = await this.getDataKeyForVersion(tenantId, version);
+      return { key, keyVersion: version };
     }
-    const existing = this.currentIndexKeys.get(tenantId);
-    if (existing) return existing;
-    const created = await this.keys.getCurrentIndexKey(tenantId);
-    this.currentIndexKeys.set(tenantId, created);
-    this.currentIndexVersions.set(tenantId, created.keyVersion);
+    const created = await this.keys.getFreshCurrentDataKey(tenantId);
+    this.trackedKeys.push(created.key);
+    this.latestDataVersion.set(tenantId, created.keyVersion);
+    let byVersion = this.dataKeysByVersion.get(tenantId);
+    if (!byVersion) {
+      byVersion = new Map();
+      this.dataKeysByVersion.set(tenantId, byVersion);
+    }
+    byVersion.set(created.keyVersion, created.key);
+    return created;
+  }
+
+  async getOrCreateCurrentIndexKey(tenantId: string): Promise<TenantKey> {
+    const version = await this.getLatestIndexVersion(tenantId);
+    if (version !== undefined) {
+      const key = await this.getIndexKeyForVersion(tenantId, version);
+      return { key, keyVersion: version };
+    }
+    const created = await this.keys.getFreshCurrentIndexKey(tenantId);
+    this.trackedKeys.push(created.key);
+    this.latestIndexVersion.set(tenantId, created.keyVersion);
+    let byVersion = this.indexKeysByVersion.get(tenantId);
+    if (!byVersion) {
+      byVersion = new Map();
+      this.indexKeysByVersion.set(tenantId, byVersion);
+    }
+    byVersion.set(created.keyVersion, created.key);
     return created;
   }
 
   zeroAll(): void {
-    for (const entry of this.currentDataKeys.values()) entry.key.fill(0);
-    for (const entry of this.currentIndexKeys.values()) entry.key.fill(0);
-    for (const byVersion of this.dataKeysByVersion.values()) {
-      for (const key of byVersion.values()) key.fill(0);
-    }
-    for (const byVersion of this.indexKeysByVersion.values()) {
-      for (const key of byVersion.values()) key.fill(0);
-    }
-    this.currentDataKeys.clear();
-    this.currentIndexKeys.clear();
+    for (const key of this.trackedKeys) key.fill(0);
+    this.trackedKeys.length = 0;
     this.dataKeysByVersion.clear();
     this.indexKeysByVersion.clear();
-    this.currentDataVersions.clear();
-    this.currentIndexVersions.clear();
+    this.latestDataVersion.clear();
+    this.latestIndexVersion.clear();
   }
-}
-
-interface RawBatchSpec {
-  pkColumns: Column[];
-  pkAliases: string[];
-  tenantAlias: string;
-  fieldAliases: Array<{ valueAlias: string; indexAlias?: string }>;
-}
-
-function createBatchSpec(pkColumns: Column[], entity: BackfillProtectedEntity): RawBatchSpec {
-  return {
-    pkColumns,
-    pkAliases: pkColumns.map((_, idx) => `pk_${idx}`),
-    tenantAlias: 'tenant',
-    fieldAliases: entity.fields.map((field, idx) => ({
-      valueAlias: `field_${idx}`,
-      indexAlias: field.index ? `bidx_${idx}` : undefined,
-    })),
-  };
-}
-
-async function fetchRawBatch(
-  dataSource: DataSource,
-  metadata: EntityMetadata,
-  entity: BackfillProtectedEntity,
-  spec: RawBatchSpec,
-  batchSize: number,
-  cursor: unknown[] | undefined,
-): Promise<ObjectLiteral[]> {
-  const alias = 'entity';
-  const driver = dataSource.driver;
-  const colRef = (column: Column) => `${driver.escape(alias)}.${driver.escape(column.databaseName)}`;
-  const qb = dataSource.getRepository(metadata.target).createQueryBuilder(alias).withDeleted();
-
-  const selections: Array<{ expr: string; rawAlias: string }> = [];
-  spec.pkColumns.forEach((col, idx) => {
-    selections.push({ expr: colRef(col), rawAlias: spec.pkAliases[idx] });
-  });
-  selections.push({ expr: colRef(entity.tenant), rawAlias: spec.tenantAlias });
-  entity.fields.forEach((field, idx) => {
-    const aliases = spec.fieldAliases[idx];
-    selections.push({ expr: colRef(field.column), rawAlias: aliases.valueAlias });
-    if (field.index && aliases.indexAlias) {
-      selections.push({ expr: colRef(field.index), rawAlias: aliases.indexAlias });
-    }
-  });
-
-  qb.select(selections[0].expr, selections[0].rawAlias);
-  for (let i = 1; i < selections.length; i += 1) {
-    qb.addSelect(selections[i].expr, selections[i].rawAlias);
-  }
-
-  if (cursor) {
-    const params: ObjectLiteral = {};
-    if (spec.pkColumns.length === 1) {
-      params.c0 = cursor[0];
-      qb.andWhere(`${colRef(spec.pkColumns[0])} > :c0`, params);
-    } else {
-      const lhs = spec.pkColumns.map(colRef).join(', ');
-      const rhs = spec.pkColumns.map((_, idx) => {
-        const name = `c${idx}`;
-        params[name] = cursor[idx];
-        return `:${name}`;
-      }).join(', ');
-      qb.andWhere(`(${lhs}) > (${rhs})`, params);
-    }
-  }
-
-  for (const col of spec.pkColumns) {
-    qb.addOrderBy(colRef(col), 'ASC');
-  }
-  qb.limit(batchSize);
-
-  return qb.getRawMany();
-}
-
-function buildUpdateConditions(
-  driver: DataSource['driver'],
-  spec: RawBatchSpec,
-  entity: BackfillProtectedEntity,
-  row: ObjectLiteral,
-  touchedIndexes: number[],
-): WhereCondition[] {
-  const conditions: WhereCondition[] = [];
-  spec.pkColumns.forEach((col, idx) => {
-    const paramName = `w_pk_${idx}`;
-    conditions.push({
-      clause: `${driver.escape(col.databaseName)} = :${paramName}`,
-      params: { [paramName]: row[spec.pkAliases[idx]] },
-    });
-  });
-  conditions.push({
-    clause: `${driver.escape(entity.tenant.databaseName)} IS NOT DISTINCT FROM :w_tenant`,
-    params: { w_tenant: row[spec.tenantAlias] ?? null },
-  });
-  for (const idx of touchedIndexes) {
-    const field = entity.fields[idx];
-    const aliases = spec.fieldAliases[idx];
-    const valueParam = `w_field_${idx}`;
-    conditions.push({
-      clause: `${driver.escape(field.column.databaseName)} IS NOT DISTINCT FROM :${valueParam}`,
-      params: { [valueParam]: row[aliases.valueAlias] ?? null },
-    });
-    if (field.index && aliases.indexAlias) {
-      const bidxParam = `w_bidx_${idx}`;
-      conditions.push({
-        clause: `${driver.escape(field.index.databaseName)} IS NOT DISTINCT FROM :${bidxParam}`,
-        params: { [bidxParam]: row[aliases.indexAlias] ?? null },
-      });
-    }
-  }
-  return conditions;
-}
-
-function setUpdateValue(values: ObjectLiteral, column: Column, value: string): void {
-  const parents = column.embeddedMetadata?.parentPropertyNames;
-  if (!parents || parents.length === 0) {
-    values[column.propertyName] = value;
-    return;
-  }
-  // Build plain nested objects so TypeORM does not invoke embedded constructors with default values.
-  let target: ObjectLiteral = values;
-  for (const parent of parents) {
-    if (!Object.prototype.hasOwnProperty.call(target, parent) || !target[parent] || typeof target[parent] !== 'object') {
-      target[parent] = {};
-    }
-    target = target[parent] as ObjectLiteral;
-  }
-  target[column.propertyName] = value;
 }
 
 function validateRow(
@@ -357,6 +361,7 @@ function validateRow(
 ): PreparedRow | undefined {
   const plaintextFields: PlaintextUpdate[] = [];
   const envelopeFields: EnvelopeCandidate[] = [];
+  const staleNullFields: IndexedField[] = [];
   let tenantId: string | undefined;
 
   const getTenantId = (): string => {
@@ -364,73 +369,138 @@ function validateRow(
     return tenantId;
   };
 
-  // Validate every non-null field on the row before any key lookup or creation.
+  // Validate every manifest field on the row before any key lookup or creation.
   for (let idx = 0; idx < entity.fields.length; idx += 1) {
     const field = entity.fields[idx];
     const aliases = spec.fieldAliases[idx];
     const rawValue = row[aliases.valueAlias];
-    if (rawValue === null || rawValue === undefined) continue;
+    const rawBidx = field.index && aliases.indexAlias ? row[aliases.indexAlias] : undefined;
+
+    if (rawValue === null || rawValue === undefined) {
+      if (field.index && rawBidx !== null && rawBidx !== undefined) {
+        staleNullFields.push({ idx, field, aliases });
+      }
+      continue;
+    }
+
     if (typeof rawValue !== 'string') {
       throw new FieldEncryptionError('An encrypted field must contain a string or null');
     }
 
     getTenantId();
-    const parsed = parseEnvelope(rawValue);
+    const parsed = parseEnvelopeMetadata(rawValue);
     if (!parsed.ok) {
-      if (parsed.error === 'malformed envelope') {
-        throw new FieldEncryptionError('malformed envelope');
+      if (parsed.reservedPrefix) {
+        throw new FieldEncryptionError(parsed.error);
       }
       plaintextFields.push({ idx, field, aliases, rawValue });
       continue;
     }
-    envelopeFields.push({ idx, field, aliases, rawValue, envelopeVersion: parsed.envelope.keyVersion });
+
+    envelopeFields.push({ idx, field, aliases, rawValue, envelopeVersion: parsed.keyVersion });
   }
 
-  if (plaintextFields.length === 0 && envelopeFields.length === 0) return undefined;
-  return { row, tenantId: getTenantId(), plaintextFields, envelopeFields };
+  if (plaintextFields.length === 0 && envelopeFields.length === 0 && staleNullFields.length === 0) {
+    return undefined;
+  }
+  return { row, tenantId, plaintextFields, envelopeFields, staleNullFields };
 }
 
 async function authenticateRow(
   prepared: PreparedRow,
   batchKeys: BatchKeyCache,
 ): Promise<AuthenticatedRow | undefined> {
-  // Authenticate every encrypted field that needs work before key creation.
   const pendingRewrites: EnvelopeRewrite[] = [];
-  for (const entry of prepared.envelopeFields) {
-    const currentDataVersion = await batchKeys.getCurrentDataVersion(prepared.tenantId);
-    const needsEnvelope = currentDataVersion === undefined || entry.envelopeVersion !== currentDataVersion;
-    let currentIndexVersion: number | undefined;
-    let needsIndex = false;
-    if (entry.field.index && entry.aliases.indexAlias) {
-      currentIndexVersion = await batchKeys.getCurrentIndexVersion(prepared.tenantId);
-      const bidxVersion = parseBlindIndexVersion(prepared.row[entry.aliases.indexAlias]);
-      needsIndex = currentIndexVersion === undefined || bidxVersion !== currentIndexVersion;
-    }
-    if (!needsEnvelope && !needsIndex) continue;
 
-    const oldDataKey = await batchKeys.getDataKeyForVersion(prepared.tenantId, entry.envelopeVersion);
-    const plaintext = decryptValue(entry.rawValue, oldDataKey);
-    if (needsEnvelope && currentDataVersion === undefined) {
-      throw new FieldEncryptionError('key version not found');
+  if (prepared.tenantId !== undefined) {
+    const tenantId = prepared.tenantId;
+
+    // Check missing index key conditions on plaintext rows before any key creation.
+    for (const entry of prepared.plaintextFields) {
+      await batchKeys.getLatestDataVersion(tenantId);
+      if (entry.field.index && entry.aliases.indexAlias) {
+        const latestIndexVersion = await batchKeys.getLatestIndexVersion(tenantId);
+        const rawBidx = prepared.row[entry.aliases.indexAlias];
+        if (latestIndexVersion === undefined && rawBidx !== null && rawBidx !== undefined) {
+          throw new FieldEncryptionError('key version not found');
+        }
+      }
     }
-    pendingRewrites.push({
-      idx: entry.idx,
-      field: entry.field,
-      aliases: entry.aliases,
-      plaintext,
-      needsEnvelope,
-      needsIndex,
-      currentDataVersion,
-      currentIndexVersion,
-    });
+
+    // Authenticate every encrypted field that needs work before any key creation.
+    for (const entry of prepared.envelopeFields) {
+      let latestDataVersion = await batchKeys.getLatestDataVersion(tenantId);
+      if (latestDataVersion === undefined) {
+        throw new FieldEncryptionError('key version not found');
+      }
+
+      let indexRefreshed = false;
+      if (entry.envelopeVersion > latestDataVersion) {
+        latestDataVersion = await batchKeys.refreshLatestDataVersion(tenantId);
+        if (entry.field.index) {
+          await batchKeys.refreshLatestIndexVersion(tenantId);
+          indexRefreshed = true;
+        }
+        if (latestDataVersion === undefined || entry.envelopeVersion > latestDataVersion) {
+          throw new FieldEncryptionError('key version not found');
+        }
+      }
+
+      let latestIndexVersion: number | undefined;
+      let bidxVersion: number | undefined;
+      let needsIndex = false;
+      const rawBidx = entry.field.index && entry.aliases.indexAlias
+        ? prepared.row[entry.aliases.indexAlias]
+        : undefined;
+
+      if (entry.field.index) {
+        latestIndexVersion = await batchKeys.getLatestIndexVersion(tenantId);
+        bidxVersion = getBlindIndexKeyVersion(rawBidx);
+        if (bidxVersion !== undefined && latestIndexVersion !== undefined && bidxVersion > latestIndexVersion) {
+          if (!indexRefreshed) {
+            latestIndexVersion = await batchKeys.refreshLatestIndexVersion(tenantId);
+          }
+          if (latestIndexVersion === undefined || bidxVersion > latestIndexVersion) {
+            throw new FieldEncryptionError('key version not found');
+          }
+        }
+        needsIndex = latestIndexVersion === undefined || bidxVersion !== latestIndexVersion;
+      }
+
+      const needsEncrypt = entry.envelopeVersion !== latestDataVersion;
+      if (!needsEncrypt && !needsIndex) continue;
+
+      const oldDataKey = await batchKeys.getDataKeyForVersion(tenantId, entry.envelopeVersion);
+      const plaintext = decryptValue(entry.rawValue, oldDataKey);
+      if (entry.field.index && latestIndexVersion === undefined && rawBidx !== null && rawBidx !== undefined) {
+        throw new FieldEncryptionError('key version not found');
+      }
+
+      pendingRewrites.push({
+        idx: entry.idx,
+        field: entry.field,
+        aliases: entry.aliases,
+        plaintext,
+        needsEncrypt,
+        needsIndex,
+      });
+    }
   }
 
-  if (prepared.plaintextFields.length === 0 && pendingRewrites.length === 0) return undefined;
+  if (
+    prepared.plaintextFields.length === 0
+    && pendingRewrites.length === 0
+    && prepared.staleNullFields.length === 0
+  ) {
+    return undefined;
+  }
+
   return {
     row: prepared.row,
     tenantId: prepared.tenantId,
     plaintextFields: prepared.plaintextFields,
     pendingRewrites,
+    staleNullFields: prepared.staleNullFields,
   };
 }
 
@@ -441,48 +511,74 @@ async function buildRowUpdate(
   ready: AuthenticatedRow,
   batchKeys: BatchKeyCache,
 ): Promise<PlannedUpdate> {
-  const values: ObjectLiteral = {};
-  const touchedIndexes: number[] = [];
-
-  for (const entry of ready.plaintextFields) {
-    const dataKey = await batchKeys.getOrCreateCurrentDataKey(ready.tenantId);
-    setUpdateValue(values, entry.field.column, encryptValue(entry.rawValue, dataKey.key, dataKey.keyVersion));
-    if (entry.field.index) {
-      const indexKey = await batchKeys.getOrCreateCurrentIndexKey(ready.tenantId);
-      setUpdateValue(values, entry.field.index, blindIndex(entry.rawValue, indexKey.key, indexKey.keyVersion));
-    }
-    touchedIndexes.push(entry.idx);
-  }
-
-  for (const entry of ready.pendingRewrites) {
-    if (entry.needsEnvelope && entry.currentDataVersion !== undefined) {
-      const nextDataKey = await batchKeys.getDataKeyForVersion(ready.tenantId, entry.currentDataVersion);
-      setUpdateValue(
-        values,
-        entry.field.column,
-        encryptValue(entry.plaintext, nextDataKey, entry.currentDataVersion),
-      );
-    }
-    if (entry.needsIndex && entry.field.index) {
-      const nextIndexKey = entry.currentIndexVersion !== undefined
-        ? {
-          key: await batchKeys.getIndexKeyForVersion(ready.tenantId, entry.currentIndexVersion),
-          keyVersion: entry.currentIndexVersion,
-        }
-        : await batchKeys.getOrCreateCurrentIndexKey(ready.tenantId);
-      setUpdateValue(
-        values,
-        entry.field.index,
-        blindIndex(entry.plaintext, nextIndexKey.key, nextIndexKey.keyVersion),
-      );
-    }
-    touchedIndexes.push(entry.idx);
-  }
-
-  return {
-    values,
-    conditions: buildUpdateConditions(driver, spec, entity, ready.row, touchedIndexes),
+  const setClauses: string[] = [];
+  const params: unknown[] = [];
+  const pushParam = (value: unknown): string => {
+    params.push(value);
+    return `$${params.length}`;
   };
+
+  for (const entry of ready.staleNullFields) {
+    if (entry.field.index) {
+      setClauses.push(`${escapeIdentifier(driver, entry.field.index.databaseName)} = ${pushParam(null)}`);
+    }
+  }
+
+  if (ready.tenantId !== undefined) {
+    const tenantId = ready.tenantId;
+
+    for (const entry of ready.plaintextFields) {
+      const dataKey = await batchKeys.getOrCreateCurrentDataKey(tenantId);
+      const encrypted = encryptValue(entry.rawValue, dataKey.key, dataKey.keyVersion);
+      setClauses.push(`${escapeIdentifier(driver, entry.field.column.databaseName)} = ${pushParam(encrypted)}`);
+      if (entry.field.index) {
+        const indexKey = await batchKeys.getOrCreateCurrentIndexKey(tenantId);
+        const bidx = blindIndex(entry.rawValue, indexKey.key, indexKey.keyVersion);
+        setClauses.push(`${escapeIdentifier(driver, entry.field.index.databaseName)} = ${pushParam(bidx)}`);
+      }
+    }
+
+    for (const entry of ready.pendingRewrites) {
+      if (entry.needsEncrypt) {
+        const latestDataVersion = await batchKeys.getLatestDataVersion(tenantId);
+        if (latestDataVersion === undefined) {
+          throw new FieldEncryptionError('key version not found');
+        }
+        const nextDataKey = await batchKeys.getDataKeyForVersion(tenantId, latestDataVersion);
+        const encrypted = encryptValue(entry.plaintext, nextDataKey, latestDataVersion);
+        setClauses.push(`${escapeIdentifier(driver, entry.field.column.databaseName)} = ${pushParam(encrypted)}`);
+      }
+      if (entry.field.index && (entry.needsEncrypt || entry.needsIndex)) {
+        const nextIndexKey = await batchKeys.getOrCreateCurrentIndexKey(tenantId);
+        const bidx = blindIndex(entry.plaintext, nextIndexKey.key, nextIndexKey.keyVersion);
+        setClauses.push(`${escapeIdentifier(driver, entry.field.index.databaseName)} = ${pushParam(bidx)}`);
+      }
+    }
+  }
+
+  const whereClauses: string[] = [];
+  for (const pk of spec.pkSpecs) {
+    const placeholder = pushParam(ready.row[pk.alias]);
+    whereClauses.push(`${escapeIdentifier(driver, pk.column.databaseName)} = ${placeholder}${pk.paramCast}`);
+  }
+  whereClauses.push(
+    `${escapeIdentifier(driver, entity.tenant.databaseName)} IS NOT DISTINCT FROM ${pushParam(ready.row[spec.tenantAlias] ?? null)}`,
+  );
+  // Guard every manifest encrypted and blind-index column so concurrent edits win.
+  entity.fields.forEach((field, idx) => {
+    const aliases = spec.fieldAliases[idx];
+    whereClauses.push(
+      `${escapeIdentifier(driver, field.column.databaseName)} IS NOT DISTINCT FROM ${pushParam(ready.row[aliases.valueAlias] ?? null)}`,
+    );
+    if (field.index && aliases.indexAlias) {
+      whereClauses.push(
+        `${escapeIdentifier(driver, field.index.databaseName)} IS NOT DISTINCT FROM ${pushParam(ready.row[aliases.indexAlias] ?? null)}`,
+      );
+    }
+  });
+
+  const sql = `UPDATE ${spec.qualifiedTable} SET ${setClauses.join(', ')} WHERE ${whereClauses.join(' AND ')} RETURNING 1`;
+  return { sql, params };
 }
 
 /** Encrypts legacy plaintext and older-version rows in bounded batches with per-batch transactions. */
@@ -491,11 +587,10 @@ export async function runBackfillEntity(
   metadata: EntityMetadata,
   entity: BackfillProtectedEntity,
   keys: TenantKeyService,
-  options: BackfillEntityOptions,
-): Promise<BackfillEntityResult> {
+  options: BackfillOptions,
+): Promise<BackfillResult> {
   assertBatchSize(options?.batchSize);
-  const pkColumns = assertPrimaryColumns(metadata);
-  const spec = createBatchSpec(pkColumns, entity);
+  const spec = createBatchSpec(dataSource, metadata, entity);
 
   let scanned = 0;
   let updated = 0;
@@ -503,12 +598,12 @@ export async function runBackfillEntity(
   let cursor: unknown[] | undefined;
 
   while (true) {
-    const rows = await fetchRawBatch(dataSource, metadata, entity, spec, options.batchSize, cursor);
+    const rows = await fetchRawBatch(dataSource, spec, options.batchSize, cursor);
     if (rows.length === 0) break;
 
     batches += 1;
     scanned += rows.length;
-    cursor = spec.pkAliases.map((alias) => rows[rows.length - 1][alias]);
+    cursor = spec.pkSpecs.map((pk) => rows[rows.length - 1][pk.alias]);
 
     const updates: PlannedUpdate[] = [];
     const batchKeys = new BatchKeyCache(keys);
@@ -527,7 +622,7 @@ export async function runBackfillEntity(
         if (ready) readyRows.push(ready);
       }
 
-      // Phase 3: Create missing keys after the full batch passes validation and authentication.
+      // Phase 3: Create missing keys and compute writes outside the batch DB transaction.
       for (const ready of readyRows) {
         updates.push(await buildRowUpdate(dataSource.driver, spec, entity, ready, batchKeys));
       }
@@ -535,23 +630,12 @@ export async function runBackfillEntity(
       batchKeys.zeroAll();
     }
 
-    // Run all KMS and crypto calls before opening the batch DB transaction.
     if (updates.length > 0) {
       let batchUpdated = 0;
       await dataSource.transaction(async (manager) => {
         for (const update of updates) {
-          const qb = manager
-            .createQueryBuilder()
-            .update(metadata.target)
-            .set(update.values)
-            .callListeners(false)
-            .updateEntity(false);
-          update.conditions.forEach((condition, idx) => {
-            if (idx === 0) qb.where(condition.clause, condition.params);
-            else qb.andWhere(condition.clause, condition.params);
-          });
-          const result = await qb.execute();
-          if (result.affected === 1) batchUpdated += 1;
+          const result = await manager.query(update.sql, update.params);
+          if (countReturnedRows(result) === 1) batchUpdated += 1;
         }
       });
       updated += batchUpdated;
@@ -563,38 +647,37 @@ export async function runBackfillEntity(
   return { scanned, updated, batches };
 }
 
-/** Counts rows whose non-null protected fields or blind indexes are not at the current format and key version. */
+/** Counts rows whose manifest fields or blind indexes are not at the current format and key version. */
 export async function runVerifyBackfill(
   dataSource: DataSource,
   metadata: EntityMetadata,
   entity: BackfillProtectedEntity,
   keys: TenantKeyService,
 ): Promise<number> {
-  const pkColumns = assertPrimaryColumns(metadata);
-  const spec = createBatchSpec(pkColumns, entity);
+  const spec = createBatchSpec(dataSource, metadata, entity);
 
   let remaining = 0;
   let cursor: unknown[] | undefined;
 
   while (true) {
-    const rows = await fetchRawBatch(dataSource, metadata, entity, spec, VERIFY_BATCH_SIZE, cursor);
+    const rows = await fetchRawBatch(dataSource, spec, DEFAULT_VERIFY_BATCH_SIZE, cursor);
     if (rows.length === 0) break;
 
-    cursor = spec.pkAliases.map((alias) => rows[rows.length - 1][alias]);
-    const currentDataVersions = new Map<string, number | undefined>();
-    const currentIndexVersions = new Map<string, number | undefined>();
+    cursor = spec.pkSpecs.map((pk) => rows[rows.length - 1][pk.alias]);
+    const latestDataVersions = new Map<string, number | undefined>();
+    const latestIndexVersions = new Map<string, number | undefined>();
 
-    const getDataVersion = async (tenantId: string): Promise<number | undefined> => {
-      if (currentDataVersions.has(tenantId)) return currentDataVersions.get(tenantId);
-      const version = await keys.findCurrentDataKeyVersion(tenantId);
-      currentDataVersions.set(tenantId, version);
+    const getLatestDataVersion = async (tenantId: string): Promise<number | undefined> => {
+      if (latestDataVersions.has(tenantId)) return latestDataVersions.get(tenantId);
+      const version = await keys.getLatestDataKeyVersion(tenantId);
+      latestDataVersions.set(tenantId, version);
       return version;
     };
 
-    const getIndexVersion = async (tenantId: string): Promise<number | undefined> => {
-      if (currentIndexVersions.has(tenantId)) return currentIndexVersions.get(tenantId);
-      const version = await keys.findCurrentIndexKeyVersion(tenantId);
-      currentIndexVersions.set(tenantId, version);
+    const getLatestIndexVersion = async (tenantId: string): Promise<number | undefined> => {
+      if (latestIndexVersions.has(tenantId)) return latestIndexVersions.get(tenantId);
+      const version = await keys.getLatestIndexKeyVersion(tenantId);
+      latestIndexVersions.set(tenantId, version);
       return version;
     };
 
@@ -606,28 +689,46 @@ export async function runVerifyBackfill(
         const field = entity.fields[idx];
         const aliases = spec.fieldAliases[idx];
         const rawValue = row[aliases.valueAlias];
-        if (rawValue === null || rawValue === undefined) continue;
-        if (typeof rawValue !== 'string') {
-          throw new FieldEncryptionError('An encrypted field must contain a string or null');
+        const rawBidx = field.index && aliases.indexAlias ? row[aliases.indexAlias] : undefined;
+
+        if (rawValue === null || rawValue === undefined) {
+          if (field.index && rawBidx !== null && rawBidx !== undefined) {
+            rowNeedsBackfill = true;
+            break;
+          }
+          continue;
         }
 
-        if (tenantId === undefined) tenantId = requireTenantId(entity.tenant, row[spec.tenantAlias]);
-        const parsed = parseEnvelope(rawValue);
+        if (typeof rawValue !== 'string') {
+          rowNeedsBackfill = true;
+          break;
+        }
+
+        if (tenantId === undefined) {
+          const transformed = readTenantValue(entity.tenant, row[spec.tenantAlias]);
+          if (typeof transformed !== 'string' || transformed.length === 0) {
+            rowNeedsBackfill = true;
+            break;
+          }
+          tenantId = transformed;
+        }
+
+        const parsed = parseEnvelopeMetadata(rawValue);
         if (!parsed.ok) {
           rowNeedsBackfill = true;
           break;
         }
 
-        const currentDataVersion = await getDataVersion(tenantId);
-        if (currentDataVersion === undefined || parsed.envelope.keyVersion !== currentDataVersion) {
+        const latestDataVersion = await getLatestDataVersion(tenantId);
+        if (latestDataVersion === undefined || parsed.keyVersion !== latestDataVersion) {
           rowNeedsBackfill = true;
           break;
         }
 
-        if (field.index && aliases.indexAlias) {
-          const currentIndexVersion = await getIndexVersion(tenantId);
-          const bidxVersion = parseBlindIndexVersion(row[aliases.indexAlias]);
-          if (currentIndexVersion === undefined || bidxVersion !== currentIndexVersion) {
+        if (field.index) {
+          const latestIndexVersion = await getLatestIndexVersion(tenantId);
+          const bidxVersion = getBlindIndexKeyVersion(rawBidx);
+          if (latestIndexVersion === undefined || bidxVersion !== latestIndexVersion) {
             rowNeedsBackfill = true;
             break;
           }
@@ -637,7 +738,7 @@ export async function runVerifyBackfill(
       if (rowNeedsBackfill) remaining += 1;
     }
 
-    if (rows.length < VERIFY_BATCH_SIZE) break;
+    if (rows.length < DEFAULT_VERIFY_BATCH_SIZE) break;
   }
 
   return remaining;
