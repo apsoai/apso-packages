@@ -18,7 +18,6 @@ import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
-import { setAcceptedDialects } from '@apso/crud';
 import { buildApsoModule } from '../src/app-apso';
 import { createSeededDataSource } from '../src/datasource';
 import {
@@ -41,7 +40,6 @@ beforeAll(async () => {
     imports: [buildApsoModule(async () => ds)],
   }).compile();
   app = mod.createNestApplication();
-  setAcceptedDialects(['postgrest']);
   // Listen on 127.0.0.1, where supertest connects, so no other local process
   // that holds the same port number can answer (seen as a stray 401).
   await app.listen(0, '127.0.0.1');
@@ -54,7 +52,6 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  setAcceptedDialects();
   const report = {
     generatedBy: 'crud-parity postgrest battery (#36/#52)',
     dialectAvailable,
@@ -175,23 +172,8 @@ describe('access rules give fixed answers in PostgREST', () => {
 
 const get = (path: string, headers: Record<string, string> = {}) => request(app.getHttpServer()).get(path).set(headers);
 
-// Specs that boot the PostgREST app (#154).
+// Specs that boot the PostgREST-only app (#154, #149).
 // The author scope checks are kept in query-names.spec.ts (#163).
-const KEPT_SPECS = [
-  'composite-key',
-  'concurrent-delete',
-  'conditional-update',
-  'crud-options',
-  'default-order',
-  'mcp',
-  'mutations',
-  'postgrest-array-ops',
-  'postgrest-count',
-  'postgrest',
-  'query-names',
-  'recover',
-  'sdk',
-];
 
 describe('the app accepts PostgREST only (#154)', () => {
   it('[154.1] runs each kept spec against an app that accepts PostgREST only', async () => {
@@ -209,18 +191,6 @@ describe('the app accepts PostgREST only (#154)', () => {
       .filter((f) => f.endsWith('.ts') && f !== 'parity.spec.ts')
       .filter((f) => forbiddenImports(f, fs.readFileSync(path.join(testDir, f), 'utf8')).length > 0);
     expect(importers).toEqual([]);
-
-    for (const name of KEPT_SPECS) {
-      const src = fs.readFileSync(path.join(testDir, `${name}.spec.ts`), 'utf8');
-      const narrow = src.indexOf("setAcceptedDialects(['postgrest'])");
-      const boot = src.search(/await \w*[aA]pp\.(init|listen)\(/);
-      expect({ name, narrows: narrow >= 0, beforeBoot: narrow >= 0 && boot > narrow, resets: src.includes('setAcceptedDialects();') }).toEqual({
-        name,
-        narrows: true,
-        beforeBoot: true,
-        resets: true,
-      });
-    }
   });
 
   it('[154.2] returns only the rows of the signed-in author when a PostgREST filter names a different author', async () => {
@@ -261,5 +231,41 @@ describe('the app accepts PostgREST only (#154)', () => {
     const widened = await get('/scoped-posts?select=id&authorId=eq.2&order=id.asc');
     expect(widened.status).toBe(200);
     expect(widened.body).toEqual([]);
+  });
+});
+
+describe('PostgREST regression coverage retained from accepted-dialects.spec.ts', () => {
+  it('supports is.not_null identically to not.is.null', async () => {
+    const a = await get('/posts?body=is.not_null&order=id.asc');
+    const b = await get('/posts?body=not.is.null&order=id.asc');
+    expect(a.status).toBe(200);
+    expect(idsOf(a.body)).toEqual(idsOf(b.body));
+    expect(idsOf(a.body)).toEqual([1, 3, 4, 5]);
+  });
+
+  it('supports not.gt and not.lte', async () => {
+    expect(idsOf((await get('/posts?views=not.gt.100&order=id.asc')).body)).toEqual([1, 4, 6]);
+    expect(idsOf((await get('/posts?views=not.lte.100&order=id.asc')).body)).toEqual([2, 3, 5]);
+  });
+
+  it('supports a negated condition inside or=()', async () => {
+    expect(idsOf((await get('/posts?or=(views.not.gte.100,views.eq.999)&order=id.asc')).body)).toEqual([3, 4, 6]);
+  });
+
+  it('supports a quoted value with a comma inside or=()', async () => {
+    const title = (await get('/posts/1')).body.title as string;
+    const res = await get(`/posts?or=(title.eq."${encodeURIComponent(title)}",title.eq."no, such (title)")&order=id.asc`);
+    expect(res.status).toBe(200);
+    expect(idsOf(res.body)).toEqual([1]);
+  });
+
+  it('refuses nestjsx auth-scope widening params and holds auth scope under PostgREST or=()', async () => {
+    for (const widen of ['or=authorId||$ne||1', `s=${encodeURIComponent('{"authorId":{"$ne":1}}')}`, 'filter=authorId||$ne||1']) {
+      expect((await get(`/scoped-posts?${widen}`)).status).toBe(400);
+    }
+    const scoped = await get('/scoped-posts?order=id.asc');
+    const pgWiden = await get('/scoped-posts?or=(authorId.neq.1,authorId.eq.1)&order=id.asc');
+    expect(pgWiden.status).toBe(200);
+    expect(idsOf(pgWiden.body)).toEqual(idsOf(scoped.body));
   });
 });

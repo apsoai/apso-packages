@@ -1,11 +1,11 @@
 /**
  * CRUD Request Interceptor (NestJS).
  *
- * Lives in the @apso/crud (NestJS) package, NOT @apso/crud-request, which
+ * Lives in the @apso/crud (NestJS) package, NOT @apso/postgrest-request, which
  * must stay client-safe (no @nestjs dependency) so the SDK/browser can build
- * queries with the parser. This interceptor parses the request via the
- * client-safe CrudRequestParser and maps its framework-agnostic
- * RequestQueryException to a 400, mirroring @nestjsx/crud.
+ * queries with the parser. This interceptor rejects nestjsx-only query
+ * parameters, parses every request via the client-safe PostgrestRequestParser,
+ * and maps its framework-agnostic RequestQueryException to a 400.
  */
 
 import {
@@ -28,9 +28,8 @@ import {
   CRUD_AUTH_OPTIONS_METADATA,
   RequestQueryException,
 } from '@apso/crud-core';
-import { CrudRequestParser } from '@apso/crud-request';
 import { PostgrestRequestParser } from '@apso/postgrest-request';
-import { resolveDialect } from './dialect';
+import { POSTGREST_EQUIVALENT, isNestjsxParam } from './nestjsx-params';
 
 @Injectable()
 export class CrudRequestInterceptor implements NestInterceptor {
@@ -64,48 +63,42 @@ export class CrudRequestInterceptor implements NestInterceptor {
       }
     }
 
-    // Select the dialect (the route's accepted dialects, then header override
-    // or param-shape when it accepts both), build the matching
-    // parser, and parse. Both parsers share the same parse(query, params,
-    // auth) -> ParsedRequest contract, so the engine downstream is identical.
-    // An invalid header or an ambiguous mixed-dialect query throws
-    // RequestQueryException -> 400 (see resolveDialect / docs/DIALECTS.md).
+    // Reject nestjsx-only query parameters on every HTTP method, then parse
+    // the request with PostgrestRequestParser. Paging/media-type headers apply
+    // to reads (GET, HEAD, or omitted method in direct unit calls) only.
+    // RequestQueryException maps to HTTP 400.
     let parsedRequest: ParsedRequest | undefined;
     const res = context.switchToHttp().getResponse();
     try {
-      const dialect = resolveDialect(
-        request.query,
-        request.headers?.['x-crud-dialect'],
-        crudOptions.dialects,
-      );
-      const parser =
-        dialect === 'postgrest'
-          ? new PostgrestRequestParser(crudOptions)
-          : new CrudRequestParser(crudOptions);
+      const rawQuery = request.query ?? {};
+      for (const [name, value] of Object.entries(rawQuery)) {
+        // Express 5 keeps the brackets in array parameter names.
+        const key = name.endsWith('[]') ? name.slice(0, -2) : name;
+        if (isNestjsxParam(key, value)) {
+          throw new RequestQueryException(
+            `The '${key}' query parameter is nestjsx syntax, and this route accepts the PostgREST ` +
+              `query syntax only. Use ${POSTGREST_EQUIVALENT[key]}.`,
+          );
+        }
+      }
+      const parser = new PostgrestRequestParser(crudOptions);
 
       const isRead = request.method === undefined || request.method === 'GET' || request.method === 'HEAD';
-      const pgRead = dialect === 'postgrest' && isRead;
-      if (pgRead && /application\/vnd\.pgrst\./i.test(String(request.headers?.accept ?? ''))) {
+      if (isRead && /application\/vnd\.pgrst\./i.test(String(request.headers?.accept ?? ''))) {
         throw new RequestQueryException(
           "The application/vnd.pgrst.* media types are not supported. A list is always a JSON array; read one row with GET /<resource>/<id>.",
         );
       }
-      const query = pgRead ? withRangeHeader(request.query, request.headers?.range) : request.query;
+      const query = isRead ? withRangeHeader(rawQuery, request.headers?.range) : rawQuery;
       parsedRequest = parser.parse(query, request.params, authContext);
       if (auth && typeof auth.insertOnly === 'function' && auth.insertOnly(auth.property ? request[auth.property] : request)) {
         parsedRequest.parsed.authInsertOnly = true;
       }
-      if (pgRead) {
+      if (isRead) {
         const count = /(?:^|[,;\s])count=(exact|planned|estimated)\b/i.exec(String(request.headers?.prefer ?? ''));
         if (count) parsedRequest.parsed.count = count[1].toLowerCase() as 'exact' | 'planned' | 'estimated';
       }
       request[PARSED_CRUD_REQUEST_KEY] = parsedRequest;
-
-      // Echo the resolved dialect so clients and the conformance battery can
-      // confirm which parser ran (harmless if the response is already sent).
-      if (res && typeof res.setHeader === 'function' && !res.headersSent) {
-        res.setHeader('X-Crud-Dialect', dialect);
-      }
     } catch (e) {
       if (e instanceof RequestQueryException) {
         throw new BadRequestException(e.message);

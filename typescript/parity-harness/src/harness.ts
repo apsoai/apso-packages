@@ -6,7 +6,6 @@ import { INestApplication, Module } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { TypeOrmModule, getDataSourceToken } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
-import { setAcceptedDialects } from '@apso/crud';
 import { Author, Post, Comment, SEED } from './entities';
 
 export async function bootApp(
@@ -33,7 +32,6 @@ export async function bootApp(
   }).compile();
 
   const app = moduleRef.createNestApplication();
-  setAcceptedDialects(['postgrest']);
   await app.init();
 
   const ds = app.get<DataSource>(getDataSourceToken());

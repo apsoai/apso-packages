@@ -16,7 +16,7 @@ import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { InjectRepository, TypeOrmModule } from '@nestjs/typeorm';
 import request from 'supertest';
 import { DataSource, Repository } from 'typeorm';
-import { Crud, CrudAuth, setAcceptedDialects } from '@apso/crud';
+import { Crud, CrudAuth } from '@apso/crud';
 import { TypeOrmCrudService } from '@apso/crud-typeorm';
 import { ApPostController, ApPostService } from '../src/app-apso';
 import { POST_CRUD_QUERY, SCOPED_AUTH } from '../src/crud-config';
@@ -28,13 +28,13 @@ jest.setTimeout(180000);
 // limit: 5 is what generated TypeScript controllers set.
 const QUERY = { ...POST_CRUD_QUERY, limit: 5 };
 
-@Crud({ model: { type: Post }, query: QUERY, dialects: ['postgrest'] })
+@Crud({ model: { type: Post }, query: QUERY })
 @Controller('pg-posts')
 class PgPostController {
   constructor(public service: ApPostService) {}
 }
 
-@Crud({ model: { type: Post }, query: QUERY, dialects: ['postgrest'] })
+@Crud({ model: { type: Post }, query: QUERY })
 @CrudAuth(SCOPED_AUTH)
 @Controller('pg-scoped-posts')
 class PgScopedPostController {
@@ -42,14 +42,14 @@ class PgScopedPostController {
 }
 
 // A controller-level filter that always applies (how a soft filter is declared).
-@Crud({ model: { type: Post }, query: { ...QUERY, filter: { published: true } }, dialects: ['postgrest'] })
+@Crud({ model: { type: Post }, query: { ...QUERY, filter: { published: true } } })
 @Controller('pg-published')
 class PgPublishedPostController {
   constructor(public service: ApPostService) {}
 }
 
 // The generated template sets alwaysPaginate; PostgREST must still answer a bare array.
-@Crud({ model: { type: Post }, query: { ...QUERY, alwaysPaginate: true, exclude: ['body'] }, dialects: ['postgrest'] })
+@Crud({ model: { type: Post }, query: { ...QUERY, alwaysPaginate: true, exclude: ['body'] } })
 @Controller('pg-envelope')
 class PgAlwaysPaginatePostController {
   constructor(public service: ApPostService) {}
@@ -61,7 +61,7 @@ class CategoryService extends TypeOrmCrudService<Category> {
   }
 }
 
-@Crud({ model: { type: Category }, query: { join: { posts: { eager: false } } }, dialects: ['postgrest'] })
+@Crud({ model: { type: Category }, query: { join: { posts: { eager: false } } } })
 @Controller('pg-categories')
 class PgCategoryController {
   constructor(public service: CategoryService) {}
@@ -106,7 +106,6 @@ beforeAll(async () => {
   class CountModule {}
   const mod = await Test.createTestingModule({ imports: [CountModule] }).compile();
   app = mod.createNestApplication();
-  setAcceptedDialects(['postgrest']);
   // Listen once on IPv4 loopback. supertest otherwise re-listens on a fresh
   // wildcard port per request, and on a busy machine another process can hold
   // that port number on 127.0.0.1 and answer instead (seen as a stray 401).
@@ -114,7 +113,6 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  setAcceptedDialects();
   // eslint-disable-next-line no-console
   console.log(observed.join('\n'));
   for (const c of [() => app?.close(), () => ds?.destroy()]) {
@@ -455,7 +453,7 @@ describe('OpenAPI document for a PostgREST-only controller', () => {
     expect(params.filter((p) => p.in === 'query').map((p) => p.name)).toEqual(['select']);
   });
 
-  it('a controller with no dialects option documents the PostgREST parameters once setAcceptedDialects narrows the app', () => {
+  it('a controller with no dialects option documents the PostgREST parameters directly', () => {
     const names = parameters(document(), '/posts').map((p) => p.name);
     expect(names.slice(0, 7)).toEqual(['select', 'order', 'limit', 'offset', 'or', 'and', 'id']);
     for (const nestjsx of ['fields', 'filter', 's', 'sort', 'join', 'page']) expect(names).not.toContain(nestjsx);
