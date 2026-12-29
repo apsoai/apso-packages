@@ -18,7 +18,7 @@ import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import request from 'supertest';
 import { Column, DataSource, DeleteDateColumn, Entity, JoinColumn, ManyToOne, PrimaryColumn, PrimaryGeneratedColumn, Repository } from 'typeorm';
 import { PGliteDriver, getPGliteInstance } from 'typeorm-pglite';
-import { Crud, CrudAuth, setAcceptedDialects } from '@apso/crud';
+import { Crud, CrudAuth } from '@apso/crud';
 import { TypeOrmCrudService } from '@apso/crud-typeorm';
 
 jest.setTimeout(180000);
@@ -243,7 +243,6 @@ beforeAll(async () => {
   class AppModule {}
   const module = await Test.createTestingModule({ imports: [AppModule] }).compile();
   app = module.createNestApplication();
-  setAcceptedDialects(['postgrest']);
   // Listen on 127.0.0.1, where supertest connects. Left to supertest, the
   // server binds every address and a request can reach another local process
   // that holds the same port number on 127.0.0.1.
@@ -251,7 +250,6 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  setAcceptedDialects();
   await app?.close();
   if (ds?.isInitialized) await ds.destroy();
 });

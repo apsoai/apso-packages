@@ -25,7 +25,7 @@ Feature: Workspace tests run without a prior build
 
   @e2e @critical @negative
   Scenario: [112.3] Fail npm test when one spec assertion fails
-    Given "typescript/packages/crud-request/src" has a spec with the assertion "expect(1).toBe(2)"
+    Given "typescript/packages/postgrest-request/src" has a spec with the assertion "expect(1).toBe(2)"
     When I run "npm test" in "typescript/"
     Then the exit code is not 0
     And the output matches "1 failed"
@@ -42,7 +42,6 @@ Feature: Workspace tests run without a prior build
     Examples:
       | package           |
       | crud              |
-      | crud-request      |
       | crud-typeorm      |
       | postgrest-request |
 
@@ -54,7 +53,6 @@ Feature: Workspace tests run without a prior build
 
     Examples:
       | package           |
-      | crud-request      |
       | crud-typeorm      |
       | postgrest-request |
       | crud              |

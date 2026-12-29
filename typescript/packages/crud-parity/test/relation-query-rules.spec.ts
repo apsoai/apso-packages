@@ -4,7 +4,7 @@ import { Test } from '@nestjs/testing';
 import { TypeOrmModule, InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository, Entity, PrimaryGeneratedColumn, ManyToOne, JoinColumn, Column, Relation } from 'typeorm';
 import request from 'supertest';
-import { Crud, setAcceptedDialects } from '@apso/crud';
+import { Crud } from '@apso/crud';
 import { TypeOrmCrudService } from '@apso/crud-typeorm';
 import { ApPostService, ApPostController, ApAuthorService, ApAuthorController, ApScopedPostController, ApExcludedAuthorController } from '../src/app-apso';
 import { ALL_ENTITIES, Author, Post, Profile } from '../src/entities';
@@ -56,7 +56,6 @@ beforeAll(async () => {
   class RuleModule {}
   const mod = await Test.createTestingModule({ imports: [RuleModule] }).compile();
   app = mod.createNestApplication();
-  setAcceptedDialects(['postgrest']);
   await app.listen(0, '127.0.0.1');
 });
 afterAll(async () => { if (app) await app.close(); if (ds?.isInitialized) await ds.destroy(); });

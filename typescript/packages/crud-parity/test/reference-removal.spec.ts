@@ -6,7 +6,6 @@ import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
-import { setAcceptedDialects } from '@apso/crud';
 import { buildApsoModule } from '../src/app-apso';
 import { createSeededDataSource } from '../src/datasource';
 
@@ -25,11 +24,9 @@ beforeAll(async () => {
   ds = await createSeededDataSource('reference_removal');
   const mod = await Test.createTestingModule({ imports: [buildApsoModule(async () => ds)] }).compile();
   app = mod.createNestApplication();
-  setAcceptedDialects(['postgrest']);
   await app.listen(0, '127.0.0.1');
 });
 afterAll(async () => {
-  setAcceptedDialects();
   await app?.close();
   if (ds?.isInitialized) await ds.destroy();
 });

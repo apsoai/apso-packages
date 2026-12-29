@@ -4,8 +4,10 @@
 
 import { Controller, Get, Post, Patch, Put, Delete } from '@nestjs/common';
 import { ApiTags, ApiOperation } from '@nestjs/swagger';
+import { Column, Entity, PrimaryGeneratedColumn } from 'typeorm';
 import { Crud, oneRowRoute } from './crud.decorator';
 import { CrudControllerOptions } from '@apso/crud-core';
+import { TypeOrmCrudService } from '@apso/crud-typeorm';
 
 // Mock entity for testing
 class TestEntity {
@@ -376,7 +378,7 @@ describe('Crud Decorator', () => {
       const nm = path.join(wsDir, 'node_modules');
       const tsc = path.join(nm, '.bin', 'tsc');
 
-      const pkgs = ['crud-core', 'crud-request', 'postgrest-request', 'crud-typeorm', 'crud'];
+      const pkgs = ['crud-core', 'postgrest-request', 'crud-typeorm', 'crud'];
       for (const dir of pkgs) {
         const p = path.join(wsDir, 'packages', dir);
         if (!fs.existsSync(path.join(p, 'dist', 'index.d.ts'))) {
@@ -444,5 +446,309 @@ describe('Crud Decorator', () => {
         fs.rmSync(tmp, { recursive: true, force: true });
       }
     }, 15000);
+
+    function prepareConsumerDir(opts?: { pack?: boolean }) {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const fs = require('fs');
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const os = require('os');
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const path = require('path');
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const { execFileSync } = require('child_process');
+
+      const wsDir = path.resolve(__dirname, '..', '..', '..');
+      const nm = path.join(wsDir, 'node_modules');
+      const tsc = path.join(nm, '.bin', 'tsc');
+      const pkgs = ['crud-core', 'postgrest-request', 'crud-typeorm', 'crud'];
+      for (const dir of pkgs) {
+        const p = path.join(wsDir, 'packages', dir);
+        if (!fs.existsSync(path.join(p, 'dist', 'index.d.ts'))) {
+          execFileSync(tsc, ['-p', path.join(p, 'tsconfig.json')], { stdio: 'pipe' });
+        }
+      }
+
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'apso-crud-149-'));
+      const tmpNm = path.join(tmp, 'node_modules');
+      fs.mkdirSync(tmpNm);
+      for (const entry of fs.readdirSync(nm)) {
+        if (entry === '@apso') continue;
+        fs.symlinkSync(path.join(nm, entry), path.join(tmpNm, entry));
+      }
+      fs.mkdirSync(path.join(tmpNm, '@apso'));
+      if (opts?.pack) {
+        const tarDir = path.join(tmp, 'tarballs');
+        fs.mkdirSync(tarDir);
+        for (const dir of pkgs) {
+          const src = path.join(wsDir, 'packages', dir);
+          const tgzName = execFileSync('npm', ['pack', '--pack-destination', tarDir], {
+            cwd: src,
+            encoding: 'utf8',
+          }).trim().split('\n').pop();
+          const dst = path.join(tmpNm, '@apso', dir);
+          fs.mkdirSync(dst, { recursive: true });
+          execFileSync('tar', ['-xzf', path.join(tarDir, tgzName), '-C', dst, '--strip-components=1'], {
+            stdio: 'pipe',
+          });
+        }
+      } else {
+        for (const dir of pkgs) {
+          const src = path.join(wsDir, 'packages', dir);
+          const dst = path.join(tmpNm, '@apso', dir);
+          fs.mkdirSync(dst, { recursive: true });
+          fs.copyFileSync(path.join(src, 'package.json'), path.join(dst, 'package.json'));
+          fs.cpSync(path.join(src, 'dist'), path.join(dst, 'dist'), { recursive: true });
+        }
+      }
+      return { tmp, wsDir, tsc };
+    }
+
+    it('[149.7] fails tsc --noEmit when @Crud or CrudRequestOptions contain dialects', () => {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const fs = require('fs');
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const path = require('path');
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const { spawnSync } = require('child_process');
+
+      const { tmp, tsc } = prepareConsumerDir();
+      try {
+        fs.writeFileSync(
+          path.join(tmp, 'tsconfig.json'),
+          JSON.stringify({
+            compilerOptions: {
+              target: 'ES2020',
+              module: 'commonjs',
+              moduleResolution: 'node',
+              strict: true,
+              skipLibCheck: true,
+              experimentalDecorators: true,
+              emitDecoratorMetadata: true,
+              types: ['node'],
+            },
+            include: ['consumer.ts'],
+          }),
+        );
+
+        const cases = [
+          [
+            "import { Crud } from '@apso/crud';",
+            'class Item { id!: number; }',
+            "@Crud({ model: { type: Item }, dialects: ['postgrest'] })",
+            'class ItemController {}',
+            'export const c = ItemController;',
+          ].join('\n'),
+          [
+            "import type { CrudRequestOptions } from '@apso/crud';",
+            "export const o: CrudRequestOptions = { dialects: ['postgrest'] };",
+          ].join('\n'),
+        ];
+
+        for (const source of cases) {
+          fs.writeFileSync(path.join(tmp, 'consumer.ts'), source);
+          const res = spawnSync(tsc, ['--noEmit', '-p', path.join(tmp, 'tsconfig.json')], {
+            encoding: 'utf8',
+          });
+          expect(res.status).not.toBe(0);
+          expect(`${res.stdout}${res.stderr}`).toContain('dialects');
+        }
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    }, 15000);
+
+    it('[149.8] documents only PostgREST query parameters on read routes', () => {
+      @Entity('doc_entities_149')
+      class DocEntity {
+        @PrimaryGeneratedColumn()
+        id!: number;
+
+        @Column('text')
+        name!: string;
+      }
+
+      @Crud({ model: { type: DocEntity }, query: { join: { posts: {} } } })
+      class DocController {}
+
+      const getManyParams = (Reflect.getMetadata('swagger/apiParameters', (DocController as any).prototype.getManyBase) || [])
+        .filter((p: any) => p.in === 'query')
+        .map((p: any) => p.name);
+      expect(getManyParams).toEqual([
+        'select', 'order', 'limit', 'offset', 'or', 'and', 'id', 'name', 'embedded',
+      ]);
+      for (const removed of ['fields', 'filter', 's', 'sort', 'join', 'page', 'per_page', 'cache']) {
+        expect(getManyParams).not.toContain(removed);
+      }
+
+      const getManyResponses = Reflect.getMetadata('swagger/apiResponse', (DocController as any).prototype.getManyBase);
+      expect(getManyResponses['200'].schema).toMatchObject({ type: 'array' });
+      expect(getManyResponses['206'].schema).toMatchObject({ type: 'array' });
+
+      const getOneParams = (Reflect.getMetadata('swagger/apiParameters', (DocController as any).prototype.getOneBase) || [])
+        .filter((p: any) => p.in === 'query')
+        .map((p: any) => p.name);
+      expect(getOneParams).toEqual(['select']);
+    });
+
+    it('[149.9] omits removed dialect exports and @apso/crud-request re-exports from @apso/crud', () => {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const fs = require('fs');
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const path = require('path');
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const { execFileSync } = require('child_process');
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const crudExports = require('./index');
+
+      const pkgDir = path.resolve(__dirname, '..');
+      const wsDir = path.resolve(pkgDir, '..', '..');
+      const dtsPath = path.join(pkgDir, 'dist', 'index.d.ts');
+      if (!fs.existsSync(dtsPath)) {
+        execFileSync(path.join(wsDir, 'node_modules', '.bin', 'tsc'), ['-p', path.join(pkgDir, 'tsconfig.json')], {
+          stdio: 'pipe',
+        });
+      }
+
+      for (const name of [
+        'detectDialect',
+        'resolveDialect',
+        'setAcceptedDialects',
+        'ALL_DIALECTS',
+        'CrudRequestParser',
+        'createRequestParser',
+        'parseRequest',
+      ]) {
+        expect(crudExports).not.toHaveProperty(name);
+      }
+
+      const dts = fs.readFileSync(dtsPath, 'utf8');
+      expect(dts).not.toContain('export type { Dialect }');
+      expect(dts).not.toContain('export { Dialect }');
+
+      const pkgJson = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
+      expect(pkgJson.dependencies).not.toHaveProperty('@apso/crud-request');
+
+      const importPattern = new RegExp("(?:from|require\\(|import\\()\\s*['\"]@apso/crud-request['\"]");
+      const walk = (dir: string): string[] =>
+        fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry: any) => {
+          const full = path.join(dir, entry.name);
+          if (entry.isDirectory()) return walk(full);
+          if (!full.endsWith('.ts')) return [];
+          return importPattern.test(fs.readFileSync(full, 'utf8')) ? [full] : [];
+        });
+
+      const offenders = ['crud', 'crud-core', 'crud-typeorm'].flatMap(pkg =>
+        walk(path.join(wsDir, 'packages', pkg, 'src')),
+      );
+      expect(offenders).toEqual([]);
+    });
+
+    it('[149.13] sets major release versions to 2.0.0 and omits the retired crud-request directory', () => {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const fs = require('fs');
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const path = require('path');
+
+      const wsDir = path.resolve(__dirname, '..', '..', '..');
+      for (const pkg of ['crud', 'crud-core', 'crud-typeorm']) {
+        const manifest = JSON.parse(fs.readFileSync(path.join(wsDir, 'packages', pkg, 'package.json'), 'utf8'));
+        expect(manifest.version).toBe('2.0.0');
+      }
+      expect(fs.existsSync(path.join(wsDir, 'packages', 'crud-request'))).toBe(false);
+    });
+
+    it('[149.14] maps malformed PostgREST queries to 400 with aligned @apso/postgrest-request and @apso/crud-core', () => {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const fs = require('fs');
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const path = require('path');
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const { execFileSync } = require('child_process');
+
+      const wsDir = path.resolve(__dirname, '..', '..', '..');
+      const pgReq = JSON.parse(
+        fs.readFileSync(path.join(wsDir, 'packages', 'postgrest-request', 'package.json'), 'utf8'),
+      );
+      const crud = JSON.parse(fs.readFileSync(path.join(wsDir, 'packages', 'crud', 'package.json'), 'utf8'));
+      expect(pgReq.version).toBe('2.0.0');
+      expect(pgReq.dependencies['@apso/crud-core']).toBe('^2.0.0');
+      expect(crud.dependencies['@apso/postgrest-request']).toBe('^2.0.0');
+
+      const { tmp } = prepareConsumerDir({ pack: true });
+      try {
+        expect(fs.existsSync(path.join(tmp, 'node_modules', '@apso', 'crud-request'))).toBe(false);
+        const script = [
+          "const { BadRequestException } = require('@nestjs/common');",
+          "const { CrudRequestInterceptor } = require('@apso/crud');",
+          'const interceptor = new CrudRequestInterceptor({ get: () => undefined });',
+          "const req = { method: 'GET', query: { age: 'bogus.1' }, headers: {}, params: {} };",
+          "const res = { headersSent: false, setHeader() {} };",
+          'const ctx = { switchToHttp: () => ({ getRequest: () => req, getResponse: () => res }), getHandler: () => undefined, getClass: () => undefined };',
+          'try {',
+          '  interceptor.intercept(ctx, { handle: () => { throw new Error("should not run"); } });',
+          "  console.log(JSON.stringify({ threw: false }));",
+          '} catch (e) {',
+          '  console.log(JSON.stringify({ threw: true, isBadRequest: e instanceof BadRequestException, status: e.getStatus && e.getStatus(), message: e.message }));',
+          '}',
+        ].join('\n');
+        const out = execFileSync(process.execPath, ['-e', script], { cwd: tmp, encoding: 'utf8' });
+        const result = JSON.parse(out.trim());
+        expect(result.threw).toBe(true);
+        expect(result.isBadRequest).toBe(true);
+        expect(result.status).toBe(400);
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    }, 30000);
+
+    it('[149.16] documents the getOne 200 response as the entity schema', async () => {
+      @Crud({ model: { type: TestEntity } })
+      class GetOneController {}
+
+      const responses = Reflect.getMetadata('swagger/apiResponse', (GetOneController as any).prototype.getOneBase);
+      expect(responses['200'].schema).toEqual({ $ref: '#/components/schemas/TestEntity' });
+
+      const entity = { id: 1, name: 'Ada', status: 'active' };
+      const qb: any = {
+        select: jest.fn(() => qb),
+        where: jest.fn(() => qb),
+        andWhere: jest.fn(() => qb),
+        cache: jest.fn(() => qb),
+        getOne: jest.fn().mockResolvedValue(entity),
+      };
+      const service = new TypeOrmCrudService({
+        target: TestEntity,
+        metadata: {
+          tableName: 'test_entities',
+          columns: [
+            { propertyName: 'id', propertyPath: 'id', isSelect: true, isPrimary: true },
+            { propertyName: 'name', propertyPath: 'name', isSelect: true, isPrimary: false },
+            { propertyName: 'status', propertyPath: 'status', isSelect: true, isPrimary: false },
+          ],
+          primaryColumns: [{ propertyName: 'id', propertyPath: 'id' }],
+          relations: [],
+        },
+        createQueryBuilder: jest.fn(() => qb),
+      } as any);
+      const got = await service.getOne({
+        options: {},
+        parsed: {
+          fields: [],
+          paramsFilter: [{ field: 'id', operator: '$eq', value: 1 }],
+          search: { id: { $eq: 1 } },
+          filter: [],
+          or: [],
+          join: [],
+          sort: [],
+          limit: 0,
+          offset: 0,
+          page: 1,
+          cache: 0,
+          dialect: 'postgrest',
+        },
+      });
+      expect(got).toEqual(entity);
+      expect('data' in (got as any)).toBe(false);
+    });
   });
 });

@@ -9,7 +9,6 @@
  */
 import { BadRequestException, INestApplication } from '@nestjs/common';
 import request from 'supertest';
-import { setAcceptedDialects } from '@apso/crud';
 import { TypeOrmCrudService } from '@apso/crud-typeorm';
 import { PostgrestRequestParser } from '@apso/postgrest-request';
 import type { ParsedRequest, CrudRequestOptions } from '@apso/crud-core';
@@ -28,7 +27,6 @@ describe('PostgREST access boundary: the join allowlist governs each embed', () 
 
   afterAll(async () => {
     await app?.close();
-    setAcceptedDialects();
   });
 
   const postgrestEmbed = (opts: CrudRequestOptions): ParsedRequest =>

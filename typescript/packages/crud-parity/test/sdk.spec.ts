@@ -12,7 +12,7 @@ import { Controller, INestApplication, Module } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
-import { Crud, CrudAuth, setAcceptedDialects } from '@apso/crud';
+import { Crud, CrudAuth } from '@apso/crud';
 import { ApPostService } from '../src/app-apso';
 import { POST_CRUD_QUERY, SCOPED_AUTH } from '../src/crud-config';
 import { createSeededDataSource } from '../src/datasource';
@@ -27,20 +27,19 @@ const ready = typeof sdk.entityParamsToPostgrest === 'function';
 // What a generated controller sets.
 const QUERY = { ...POST_CRUD_QUERY, limit: 5, alwaysPaginate: true };
 
-@Crud({ model: { type: Post }, query: QUERY, dialects: ['postgrest'] })
+@Crud({ model: { type: Post }, query: QUERY })
 @Controller('posts')
 class PostController {
   constructor(public service: ApPostService) {}
 }
 
-@Crud({ model: { type: Post }, query: QUERY, dialects: ['postgrest'] })
+@Crud({ model: { type: Post }, query: QUERY })
 @CrudAuth(SCOPED_AUTH)
 @Controller('my-posts')
 class ScopedPostController {
   constructor(public service: ApPostService) {}
 }
 
-// Accepts both dialects, as a service does before it is switched over.
 @Crud({ model: { type: Post }, query: QUERY })
 @Controller('both-posts')
 class BothDialectsPostController {
@@ -66,7 +65,6 @@ class BothDialectsPostController {
     class SdkModule {}
     const mod = await Test.createTestingModule({ imports: [SdkModule] }).compile();
     app = mod.createNestApplication();
-    setAcceptedDialects(['postgrest']);
     await app.listen(0, '127.0.0.1');
     const baseURL = `http://127.0.0.1:${(app.getHttpServer().address() as AddressInfo).port}`;
     client = new sdk.ApsoClient({ baseURL, apiKey: 'k', client: 'fetch' });
@@ -74,7 +72,6 @@ class BothDialectsPostController {
   });
 
   afterAll(async () => {
-    setAcceptedDialects();
     for (const c of [() => app?.close(), () => ds?.destroy()]) {
       try {
         await c();

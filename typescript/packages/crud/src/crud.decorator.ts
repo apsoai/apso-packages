@@ -28,7 +28,6 @@ import {
 } from '@apso/crud-core';
 import { getMetadataArgsStorage } from 'typeorm';
 import { CrudRequestInterceptor } from './crud-request.interceptor';
-import { isPostgrestOnly, onAcceptedDialectsChange } from './dialect';
 
 type SwaggerDecorator = (...args: any[]) => any;
 
@@ -117,29 +116,10 @@ function generateCrudRoutes(target: any, options: CrudControllerOptions) {
         summary: `Get many ${entityName}`,
         description: `Retrieve multiple ${entityName} entities with filtering, sorting, and pagination`
       }),
-      ApiResponse({
-        status: 200,
-        description: `${entityName} entities retrieved successfully`,
-        schema: {
-          type: 'object',
-          properties: {
-            data: { type: 'array', items: { $ref: `#/components/schemas/${entityName}` } },
-            count: { type: 'number' },
-            total: { type: 'number' },
-            page: { type: 'number' },
-            pageCount: { type: 'number' }
-          }
-        }
-      })
     ];
 
     const getManyRoute = applyMethodDecorators(target, 'getMany', getManyDecorators);
-    // The query parameters depend on the accepted dialects, which the app can
-    // set after this decorator has run (setAcceptedDialects), so they are
-    // written now and again on every change.
-    const document = () => documentRead(target, getManyRoute, options, true);
-    document();
-    onAcceptedDialectsChange(document);
+    documentRead(target, getManyRoute, options, true);
   }
 
   // GET One - GET /:id
@@ -155,19 +135,14 @@ function generateCrudRoutes(target: any, options: CrudControllerOptions) {
         status: 200,
         description: `${entityName} entity retrieved successfully`,
         schema: {
-          type: 'object',
-          properties: {
-            data: { $ref: `#/components/schemas/${entityName}` }
-          }
+          $ref: `#/components/schemas/${entityName}`
         }
       }),
       ApiResponse({ status: 404, description: `${entityName} not found` })
     ];
 
     const getOneRoute = applyMethodDecorators(target, 'getOne', getOneDecorators);
-    const document = () => documentRead(target, getOneRoute, options, false);
-    document();
-    onAcceptedDialectsChange(document);
+    documentRead(target, getOneRoute, options, false);
   }
 
   // POST Create - POST /
@@ -367,9 +342,9 @@ const API_PARAMETERS = 'swagger/apiParameters';
 const DOCUMENTED_QUERY = 'apso:crud:documented-query';
 
 /**
- * Write the query documentation of a read route (list or read by id) for the
- * dialects the controller accepts now. Replaces what an earlier call wrote and
- * leaves parameters documented by anyone else alone.
+ * Write the PostgREST query documentation of a read route (list or read by id).
+ * Replaces what an earlier call wrote and leaves parameters documented by
+ * anyone else alone.
  */
 function documentRead(target: any, routeName: string | undefined, options: CrudControllerOptions, list: boolean) {
   const proto = target.prototype;
@@ -378,12 +353,7 @@ function documentRead(target: any, routeName: string | undefined, options: CrudC
   if (typeof handler !== 'function') return;
   const descriptor = Object.getOwnPropertyDescriptor(proto, routeName) || { value: handler };
 
-  const postgrest = isPostgrestOnly(options.dialects as any);
-  const docs: Array<{ name: string } & Record<string, any>> = postgrest
-    ? postgrestQueryParameters(options, list)
-    : list
-      ? NESTJSX_QUERY_PARAMETERS.filter(p => p.name !== 'join' || options.query?.join)
-      : [];
+  const docs: Array<{ name: string } & Record<string, any>> = postgrestQueryParameters(options, list);
 
   const mine: string[] = Reflect.getMetadata(DOCUMENTED_QUERY, handler) || [];
   const kept = (Reflect.getMetadata(API_PARAMETERS, handler) || []).filter(
@@ -395,30 +365,17 @@ function documentRead(target: any, routeName: string | undefined, options: CrudC
 
   if (!list) return;
   const entityName = options.model?.type?.name || 'Entity';
-  if (postgrest) {
-    const rows = { type: 'array', items: { $ref: `#/components/schemas/${entityName}` } };
-    const contentRange = {
-      'Content-Range': {
-        description: "Rows returned and the total: 0-9/42. The total is * unless 'Prefer: count=exact' was sent or no limit was sent and more rows exist.",
-        schema: { type: 'string' },
-      },
-    };
-    ApiOperation({ summary: `Get many ${entityName}`, description: postgrestListDescription(options) })(proto, routeName, descriptor);
-    ApiResponse({ status: 200, description: 'The rows, as a JSON array', schema: rows, headers: contentRange })(proto, routeName, descriptor);
-    ApiResponse({ status: 206, description: 'Part of the matching rows; Content-Range has the total', schema: rows, headers: contentRange })(proto, routeName, descriptor);
-  }
+  const rows = { type: 'array', items: { $ref: `#/components/schemas/${entityName}` } };
+  const contentRange = {
+    'Content-Range': {
+      description: "Rows returned and the total: 0-9/42. The total is * unless 'Prefer: count=exact' was sent or no limit was sent and more rows exist.",
+      schema: { type: 'string' },
+    },
+  };
+  ApiOperation({ summary: `Get many ${entityName}`, description: postgrestListDescription(options) })(proto, routeName, descriptor);
+  ApiResponse({ status: 200, description: 'The rows, as a JSON array', schema: rows, headers: contentRange })(proto, routeName, descriptor);
+  ApiResponse({ status: 206, description: 'Part of the matching rows; Content-Range has the total', schema: rows, headers: contentRange })(proto, routeName, descriptor);
 }
-
-const NESTJSX_QUERY_PARAMETERS = [
-  { name: 'fields', description: 'Comma-separated list of fields to select', example: 'name,status,id' },
-  { name: 'filter', description: 'Filter conditions (field||operator||value)', example: 'status||$eq||Active' },
-  { name: 's', description: 'Complex search conditions (JSON)', example: '{"name": {"$contL": "John"}}' },
-  { name: 'sort', description: 'Sort conditions (field,order)', example: 'name,ASC' },
-  { name: 'join', description: 'Join relations', example: 'facilities||id,status' },
-  { name: 'limit', type: 'number', description: 'Number of items per page' },
-  { name: 'page', type: 'number', description: 'Page number' },
-  { name: 'offset', type: 'number', description: 'Number of items to skip' },
-];
 
 /** Names a column filter parameter cannot take: they are PostgREST's own. */
 const POSTGREST_RESERVED = new Set(['select', 'order', 'limit', 'offset', 'or', 'and', 'embedded']);

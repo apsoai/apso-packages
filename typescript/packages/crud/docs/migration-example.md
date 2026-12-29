@@ -1,22 +1,25 @@
-# Migration example: @nestjsx/crud -> @apso/crud
+# Migration example: `@nestjsx/crud` -> `@apso/crud`
 
-Moved out of src/ (illustrative code, interfaces used as values; never compiled). Seed for the #14 migration guide.
+Moved out of `src/` (illustrative code; interfaces used as values, never compiled).
+
+> In `@apso/crud` `2.0.0`, PostgREST is the only query syntax and `getMany` always returns a bare JSON array with `Content-Range` headers. See [MIGRATION.md](./MIGRATION.md) and [POSTGREST_SYNTAX.md](./POSTGREST_SYNTAX.md).
 
 ```typescript
 /**
  * Migration Example - TestCustomer Controller
  *
- * This shows your exact TestCustomer controller migrated to use Apso CRUD
- * instead of nestjsx/crud. The migration is minimal and maintains 100% API compatibility.
+ * Shows a TestCustomer controller and service migrated from @nestjsx/crud
+ * to @apso/crud 2.0.0. Controller and service wiring changes stay minimal;
+ * HTTP read clients must use PostgREST query syntax (see POSTGREST_SYNTAX.md).
  */
 
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
-import { Crud, CrudController, CrudValidationGroups } from './index';
+import { Crud, CrudController, CrudValidationGroups } from '@apso/crud';
 import { TypeOrmCrudService } from '@apso/crud-typeorm';
 
-// This would be your existing entity (unchanged)
+// Existing entity (unchanged)
 interface TestCustomer {
   id: number;
   created_at: Date;
@@ -34,7 +37,7 @@ interface TestCustomer {
   facilities: any[];
 }
 
-// This would be your existing create DTO (unchanged)
+// Existing create DTO (unchanged)
 interface TestCustomerCreate {
   name: string;
   country: string;
@@ -49,7 +52,7 @@ interface TestCustomerCreate {
 }
 
 /**
- * BEFORE (nestjsx/crud):
+ * BEFORE (@nestjsx/crud):
  */
 /*
 import { Injectable } from '@nestjs/common';
@@ -67,7 +70,7 @@ export class TestCustomerService extends TypeOrmCrudService<TestCustomer> {
     super(customerRepo);
   }
 
-  // Workaround for issue #777 - duplicate field selection
+  // Workaround for duplicate field selection
   getSelect(query: ParsedRequestParams, options: QueryOptions) {
     return [...new Set(super.getSelect(query, options))];
   }
@@ -75,7 +78,7 @@ export class TestCustomerService extends TypeOrmCrudService<TestCustomer> {
 */
 
 /**
- * AFTER (Apso CRUD):
+ * AFTER (@apso/crud 2.0.0):
  */
 @Injectable()
 export class TestCustomerService extends TypeOrmCrudService<TestCustomer> {
@@ -86,23 +89,21 @@ export class TestCustomerService extends TypeOrmCrudService<TestCustomer> {
     super(customerRepo, {
       query: {
         limit: 5,
-        alwaysPaginate: true,
         maxLimit: 100
       }
     });
   }
 
-  // No workaround needed! The duplicate field bug is automatically fixed
-  // in our TypeOrmCrudService implementation
+  // Duplicate field selection is fixed in TypeOrmCrudService.
 }
 
 /**
- * BEFORE (nestjsx/crud):
+ * BEFORE (@nestjsx/crud):
  */
 /*
-import { Controller, Override } from '@nestjs/common';
+import { Controller } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBody } from '@nestjs/swagger';
-import { Crud, CrudController } from '@nestjsx/crud';
+import { Crud, CrudController, Override, ParsedRequest, CrudRequest } from '@nestjsx/crud';
 import { TestCustomer } from './TestCustomer.entity';
 import { TestCustomerCreate } from './TestCustomer.dto';
 import { TestCustomerService } from './TestCustomer.service';
@@ -116,7 +117,6 @@ import { TestCustomerService } from './TestCustomer.service';
   },
   query: {
     limit: 5,
-    alwaysPaginate: true,
     join: {
       customer: { eager: false },
       'customer.facilities': { eager: false },
@@ -139,38 +139,11 @@ export class TestCustomerController implements CrudController<TestCustomer> {
   getOneBase(@ParsedRequest() req: CrudRequest) {
     return this.base.getOneBase(req);
   }
-
-  @Override()
-  @ApiOperation({ summary: 'Create One TestCustomer' })
-  @ApiBody({ type: TestCustomerCreate, description: 'TestCustomer data' })
-  createOneBase(@ParsedRequest() req: CrudRequest, @CrudRequestBody() dto: TestCustomerCreate) {
-    return this.base.createOneBase(req, dto);
-  }
-
-  @Override()
-  @ApiOperation({ summary: 'Update One TestCustomer' })
-  @ApiBody({ type: TestCustomer, description: 'TestCustomer data for update' })
-  updateOneBase(@ParsedRequest() req: CrudRequest, @CrudRequestBody() dto: TestCustomer) {
-    return this.base.updateOneBase(req, dto);
-  }
-
-  @Override()
-  @ApiOperation({ summary: 'Replace One TestCustomer' })
-  @ApiBody({ type: TestCustomer, description: 'TestCustomer data for replace' })
-  replaceOneBase(@ParsedRequest() req: CrudRequest, @CrudRequestBody() dto: TestCustomer) {
-    return this.base.replaceOneBase(req, dto);
-  }
-
-  @Override()
-  @ApiOperation({ summary: 'Delete One TestCustomer' })
-  deleteOneBase(@ParsedRequest() req: CrudRequest) {
-    return this.base.deleteOneBase(req);
-  }
 }
 */
 
 /**
- * AFTER (Apso CRUD):
+ * AFTER (@apso/crud 2.0.0):
  */
 @Crud({
   model: { type: TestCustomer },
@@ -181,7 +154,6 @@ export class TestCustomerController implements CrudController<TestCustomer> {
   },
   query: {
     limit: 5,
-    alwaysPaginate: true,
     join: {
       customer: { eager: false },
       'customer.facilities': { eager: false },
@@ -193,51 +165,25 @@ export class TestCustomerController extends CrudController<TestCustomer> {
     super();
   }
 
-  // That's it! No need to override every method manually.
-  // All the API operations are automatically generated with proper Swagger docs.
-  // The @Crud() decorator handles all the routing, validation, and documentation.
-
-  // If you need custom logic, you can use hooks:
+  // Optional lifecycle hooks:
   protected async beforeGetMany(req: any): Promise<void> {
-    // Custom logic before getting many customers
     console.log('About to fetch customers with filters:', req.parsed.filter);
   }
 
-  protected async afterGetMany(req: any, result: any): Promise<any> {
-    // Custom logic after getting many customers
-    console.log(`Retrieved ${result.count} customers out of ${result.total} total`);
+  protected async afterGetMany(req: any, result: TestCustomer[]): Promise<TestCustomer[]> {
+    // getMany returns a bare JSON array in @apso/crud 2.0.0.
+    console.log(`Retrieved ${result.length} customers`);
     return result;
   }
-
-  // Or override specific methods if needed:
-  // async getMany(@Req() req: any): Promise<GetManyResponse<TestCustomer>> {
-  //   // Custom implementation
-  //   return super.getMany(req);
-  // }
 }
 
 /**
  * MIGRATION SUMMARY:
  *
- * Changes Required:
- * 1. Update imports from '@nestjsx/crud' to '@apso/crud'
- * 2. Remove the duplicate field workaround from services
- * 3. Remove manual @Override() decorators from controllers
- * 4. Extend CrudController instead of implementing CrudController
- * 5. Remove @Controller and @ApiTags (handled by @Crud decorator)
- *
- * Benefits Gained:
- * ✅ Bug fixes (duplicate field selection, etc.)
- * ✅ Better TypeScript support
- * ✅ Automatic Swagger documentation
- * ✅ Cleaner code (less boilerplate)
- * ✅ Hook system for custom logic
- * ✅ Performance improvements
- * ✅ Full control over the codebase
- *
- * API Compatibility: 100%
- * - All existing clients continue to work without changes
- * - All query parameters work exactly the same
- * - Response formats are identical
- * - Error handling is compatible
- */```
+ * 1. Replace @nestjsx/crud and @nestjsx/crud-typeorm imports with @apso/crud and @apso/crud-typeorm.
+ * 2. Replace @nestjsx/crud-request imports with @apso/crud-core (types) or @apso/postgrest-request (parser).
+ * 3. Remove duplicate field selection workarounds from services.
+ * 4. Update HTTP read callers to send PostgREST query syntax (for example ?select=id,name&status=eq.active&order=id.desc&limit=5).
+ * 5. Read list responses as bare JSON arrays and use Content-Range with Prefer: count=exact for totals.
+ */
+```

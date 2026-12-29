@@ -15,7 +15,7 @@ import { Test } from '@nestjs/testing';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
-import { Crud, CrudAuth, setAcceptedDialects } from '@apso/crud';
+import { Crud, CrudAuth } from '@apso/crud';
 import { ApPostService } from '../src/app-apso';
 import { POST_CRUD_QUERY, SCOPED_AUTH } from '../src/crud-config';
 import { createSeededDataSource } from '../src/datasource';
@@ -37,12 +37,12 @@ const QUERY = { ...POST_CRUD_QUERY, limit: 5, exclude: ['body'] };
     const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
     const { StreamableHTTPClientTransport } = require('@modelcontextprotocol/sdk/client/streamableHttp.js');
 
-    @Crud({ model: { type: Post }, query: QUERY, dialects: ['postgrest'] })
+    @Crud({ model: { type: Post }, query: QUERY })
     @Controller('posts')
     class PostController {
       constructor(public service: ApPostService) {}
     }
-    @Crud({ model: { type: Post }, query: QUERY, dialects: ['postgrest'] })
+    @Crud({ model: { type: Post }, query: QUERY })
     @CrudAuth(SCOPED_AUTH)
     @Controller('my-posts')
     class ScopedPostController {
@@ -66,7 +66,6 @@ const QUERY = { ...POST_CRUD_QUERY, limit: 5, exclude: ['body'] };
     class McpModule {}
     const mod = await Test.createTestingModule({ imports: [McpModule] }).compile();
     app = mod.createNestApplication();
-    setAcceptedDialects(['postgrest']);
     mountMcp(app, SwaggerModule.createDocument(app, new DocumentBuilder().setTitle('parity').build()));
     await app.listen(0, '127.0.0.1');
     const url = new URL(`http://127.0.0.1:${(app.getHttpServer().address() as AddressInfo).port}/mcp`);
@@ -75,7 +74,6 @@ const QUERY = { ...POST_CRUD_QUERY, limit: 5, exclude: ['body'] };
   });
 
   afterAll(async () => {
-    setAcceptedDialects();
     for (const c of [() => client?.close(), () => app?.close(), () => ds?.destroy()]) {
       try {
         await c();
