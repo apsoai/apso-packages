@@ -20,6 +20,8 @@ describe('Apso SDK Client', () => {
   
   const client = ApsoClientFactory.getClient(config);
   const mock = new MockAdapter(axios);
+  const hasHeader = (headers: Record<string, any> | undefined, name: string) =>
+    Object.keys(headers ?? {}).some((k) => k.toLowerCase() === name.toLowerCase());
 
   afterEach(() => {
     mock.reset();
@@ -81,9 +83,9 @@ describe('Apso SDK Client', () => {
   // ============================================================================
 
   describe('Semantic CRUD Methods', () => {
-    test('findMany() returns paginated data, with the total read from Content-Range', async () => {
+    test('findMany() returns paginated data, keeps Prefer: count=exact, and sends no X-Crud-Dialect header', async () => {
       mock.onGet('/Product?status=eq.active&limit=20').reply((config) => {
-        expect(config.headers?.['X-Crud-Dialect']).toBe('postgrest');
+        expect(hasHeader(config.headers, 'x-crud-dialect')).toBe(false);
         expect(config.headers?.Prefer).toBe('count=exact');
         return [206, [{ id: 1, name: 'Product 1' }], { 'content-range': '0-0/100' }];
       });
@@ -95,6 +97,23 @@ describe('Apso SDK Client', () => {
         total: 100,
         page: 1,
         pageCount: 5
+      });
+    });
+
+    test('get() sends no X-Crud-Dialect header and keeps Prefer: count=exact', async () => {
+      mock.onGet('/Product?status=eq.active&limit=10').reply((config) => {
+        expect(hasHeader(config.headers, 'x-crud-dialect')).toBe(false);
+        expect(config.headers?.Prefer).toBe('count=exact');
+        return [206, [{ id: 1, name: 'Product 1' }], { 'content-range': '0-0/10' }];
+      });
+
+      const result = await client.get('/Product', { filter: { status: 'active' }, limit: 10 });
+      expect(result).toEqual({
+        data: [{ id: 1, name: 'Product 1' }],
+        count: 1,
+        total: 10,
+        page: 1,
+        pageCount: 1,
       });
     });
 
@@ -183,6 +202,30 @@ describe('Apso SDK Client', () => {
     try {
       const viaFetch = ApsoClientFactory.getClient({ baseURL: 'https://empty-body.example.com', apiKey: 'k', client: 'fetch' });
       await expect(viaFetch.entity('Posts').where({ id: 1 }).remove()).resolves.toBeUndefined();
+    } finally {
+      global.fetch = realFetch;
+    }
+  });
+
+  test('fetch transport: entity() and get() send no X-Crud-Dialect header and keep Prefer: count=exact', async () => {
+    const realFetch = global.fetch;
+    const calls: Array<{ url: string; headers: Record<string, string> }> = [];
+    global.fetch = jest.fn(async (url: string, init: any) => {
+      calls.push({ url, headers: init?.headers ?? {} });
+      return new Response(JSON.stringify([{ id: 1 }]), {
+        status: 206,
+        headers: { 'content-range': '0-0/1' },
+      });
+    }) as any;
+    try {
+      const viaFetch = ApsoClientFactory.getClient({ baseURL: 'https://headers.example.com', apiKey: 'k', client: 'fetch' });
+      await viaFetch.entity('Posts').limit(10).findMany();
+      await viaFetch.get('/Posts', { limit: 10 });
+      expect(calls).toHaveLength(2);
+      for (const call of calls) {
+        expect(hasHeader(call.headers, 'x-crud-dialect')).toBe(false);
+        expect(call.headers.Prefer).toBe('count=exact');
+      }
     } finally {
       global.fetch = realFetch;
     }

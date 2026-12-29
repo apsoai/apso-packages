@@ -26,15 +26,17 @@ beforeEach(() => {
 });
 
 const qs = () => decodeURIComponent(new URL(lastCall.url).search);
+const hasHeader = (headers: Record<string, any> | undefined, name: string) =>
+  Object.keys(headers ?? {}).some((k) => k.toLowerCase() === name.toLowerCase());
 
 describe('postgrest from() — query serialization', () => {
-  it('GET with the postgrest dialect header and eq filter', async () => {
+  it('GET sends no X-Crud-Dialect header and serializes eq filter', async () => {
     mockFetch([{ id: 1 }]);
     const { data, error } = await client().from('posts').select('*').eq('status', 'active');
     expect(lastCall.init.method).toBe('GET');
     expect(new URL(lastCall.url).pathname).toBe('/posts');
     expect(qs()).toBe('?status=eq.active');
-    expect(lastCall.init.headers['X-Crud-Dialect']).toBe('postgrest');
+    expect(hasHeader(lastCall.init.headers, 'x-crud-dialect')).toBe(false);
     expect(data).toEqual([{ id: 1 }]);
     expect(error).toBeNull();
   });
@@ -99,46 +101,60 @@ describe('postgrest from() — return shaping', () => {
     expect(error).toBeNull();
   });
 
-  it('exposes count from the Content-Range header', async () => {
+  it('exposes count from the Content-Range header and sends no X-Crud-Dialect header', async () => {
     mockFetch([{ id: 1 }], { headers: { 'content-range': '0-0/42' } });
     const { count } = await client().from('p').select('*', { count: 'exact' });
     expect(count).toBe(42);
     expect(lastCall.init.headers['Prefer']).toContain('count=exact');
+    expect(hasHeader(lastCall.init.headers, 'x-crud-dialect')).toBe(false);
   });
 });
 
 describe('postgrest from() — mutations', () => {
-  it('insert() POSTs the body', async () => {
+  it('insert() POSTs the body with no X-Crud-Dialect header', async () => {
     mockFetch([{ id: 1, name: 'a' }]);
     await client().from('u').insert({ name: 'a' }).select();
     expect(lastCall.init.method).toBe('POST');
     expect(JSON.parse(lastCall.init.body)).toEqual({ name: 'a' });
     expect(lastCall.init.headers['Prefer']).toContain('return=representation');
+    expect(hasHeader(lastCall.init.headers, 'x-crud-dialect')).toBe(false);
   });
 
-  it('update() PATCHes with filters', async () => {
+  it('update() PATCHes with filters and no X-Crud-Dialect header', async () => {
     mockFetch([{ id: 1 }]);
     await client().from('u').update({ name: 'b' }).eq('id', 1);
     expect(lastCall.init.method).toBe('PATCH');
     expect(JSON.parse(lastCall.init.body)).toEqual({ name: 'b' });
     expect(qs()).toContain('id=eq.1');
+    expect(hasHeader(lastCall.init.headers, 'x-crud-dialect')).toBe(false);
   });
 
-  it('delete() DELETEs with filters', async () => {
+  it('delete() DELETEs with filters and no X-Crud-Dialect header', async () => {
     mockFetch(null, { status: 204 });
     await client().from('u').delete().eq('id', 1);
     expect(lastCall.init.method).toBe('DELETE');
     expect(qs()).toContain('id=eq.1');
+    expect(hasHeader(lastCall.init.headers, 'x-crud-dialect')).toBe(false);
   });
 });
 
 describe('postgrest from() — errors never throw', () => {
-  it('HTTP 400 surfaces on .error', async () => {
-    mockFetch({ message: 'bad filter', code: '42703' }, { status: 400, ok: false });
-    const { data, error } = await client().from('p').select('*').eq('nope', 1);
-    expect(data).toBeNull();
-    expect(error?.message).toBe('bad filter');
-    expect(error?.code).toBe('42703');
+  it('HTTP 400 returns { data, error } with no X-Crud-Dialect header', async () => {
+    mockFetch(
+      { message: 'bad filter', code: '42703' },
+      { status: 400, ok: false, headers: { 'x-request-id': 'req-400' } },
+    );
+    const res = await client().from('p').select('*').eq('nope', 1);
+    expect(hasHeader(lastCall.init.headers, 'x-crud-dialect')).toBe(false);
+    expect(res.data).toBeNull();
+    expect(res.error).toEqual({
+      message: 'bad filter',
+      details: null,
+      hint: null,
+      code: '42703',
+      requestId: 'req-400',
+    });
+    expect(res.status).toBe(400);
   });
 
   it('unsupported operators throw a clear error', () => {
