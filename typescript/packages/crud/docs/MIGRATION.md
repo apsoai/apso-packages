@@ -1,86 +1,106 @@
-# Migrating from `@nestjsx/crud` 4.5.0 to `@apso/crud`
+# Migrating to `@apso/crud` 2.0.0
 
-`@apso/crud` is a drop-in replacement for the abandoned `@nestjsx/crud`
-4.5.0. It reproduces the same query surface (joins, filters, search, sort,
-pagination) and the same controller/service API, so migrating is an
-**import swap** — no controller, service, or DTO logic changes.
+`@apso/crud` `2.0.0` is a NestJS CRUD framework that preserves `@nestjsx/crud` controller, decorator, and TypeORM service patterns while using **PostgREST as its only query syntax**. Every read request is parsed by `PostgrestRequestParser` (`@apso/postgrest-request`). Legacy nestjsx query parameters (`fields`, `filter`, `join`, `sort`, `s`, `per_page`, `page`, `cache`, and non-parenthesised `or`) return HTTP 400 naming their PostgREST equivalent.
 
-This guide targets **`@apso/crud` 1.0.1** (the full-parity release). It is
-the exact procedure used to migrate the Apso platform server (182 files,
-528 tests, zero behavior change), and is the recommended path for any
-`@nestjsx/crud@4.5.0` codebase, including the Acquisition.com service.
+See [POSTGREST_SYNTAX.md](./POSTGREST_SYNTAX.md) for the complete supported PostgREST read syntax, headers, and HTTP 400 rules.
 
-> After migrating, `@apso/crud` can also accept the PostgREST query dialect
-> (`?select=`, `?col=op.value`, resource embedding) against the same
-> endpoints with no code change. PostgREST conformance is still hardening
-> (see the open `postgrest dialect` issues); treat the nestjsx dialect as
-> the stable surface for now. See [DIALECTS.md](./DIALECTS.md).
+## Upgrading from `@apso/crud` 1.x to 2.0.0 (major release)
 
-## TL;DR
+In `2.0.0`, `@apso/crud` accepts PostgREST as its only query syntax. All dialect selection APIs, the `dialects` option, the `X-Crud-Dialect` header, and the `@apso/crud-request` parser re-exports are removed.
 
-1. Replace the three packages in `package.json`.
-2. Swap the imports (three find-and-replaces).
-3. Fix any deep imports into `@nestjsx/crud/lib/*` (use the public entry).
-4. Build and run your tests — they should pass unchanged.
+Key behavioral changes in `2.0.0`:
 
-## 1. Packages
+1. Every route parses queries with `PostgrestRequestParser` (`@apso/postgrest-request`).
+2. Legacy nestjsx query parameters return HTTP 400 with their PostgREST equivalent (see [POSTGREST_SYNTAX.md](./POSTGREST_SYNTAX.md#legacy-nestjsx-query-parameters-http-400)).
+3. `getMany` always returns a bare JSON array with `Range-Unit: items` and `Content-Range` headers (and HTTP 206 for partial counted pages). It never returns the `{ data, count, total, page, pageCount }` envelope.
+4. `getOne` OpenAPI metadata documents the entity schema directly (`$ref: #/components/schemas/<Entity>`).
+5. `Accept: application/vnd.pgrst.*` on reads and `Range` combined with `limit`/`offset` return HTTP 400.
+
+### Removed exports, options, headers, and packages
+
+| Removed in 2.0.0 | Replacement |
+|---|---|
+| `detectDialect` | None. Every request uses `PostgrestRequestParser`; remove dialect detection calls. |
+| `resolveDialect` | None. Every request uses PostgREST; remove dialect resolution calls. |
+| `setAcceptedDialects` | None. Remove start-up calls; every `@Crud` controller accepts PostgREST only. |
+| `ALL_DIALECTS` | None. Only the PostgREST query syntax exists. |
+| `Dialect` | None. Remove type imports. |
+| `CrudRequestParser` | `PostgrestRequestParser` from `@apso/postgrest-request` (also re-exported from `@apso/crud`). |
+| `createRequestParser` | `createPostgrestParser` from `@apso/postgrest-request` (also re-exported from `@apso/crud`). |
+| `parseRequest` | `parsePostgrest` from `@apso/postgrest-request` (also re-exported from `@apso/crud`). |
+| `@Crud` `dialects` option | None. Remove `dialects` from `@Crud({ ... })` options; every controller accepts PostgREST only. |
+| `X-Crud-Dialect` header | None. Stop sending or reading `X-Crud-Dialect`; the server ignores it on requests and does not emit it on responses. |
+| `@apso/crud-request` | `@apso/postgrest-request` for client-safe PostgREST parsing, and `@apso/crud-core` (or `@apso/crud`) for shared types (`ParsedRequestParams`, `SCondition`). |
+
+### Upgrade checklist from 1.x to 2.0.0
+
+1. Upgrade `@apso/crud`, `@apso/crud-core`, `@apso/crud-typeorm`, and `@apso/postgrest-request` together to `^2.0.0`.
+2. Remove `@apso/crud-request` from `package.json` and update imports to `@apso/postgrest-request` or `@apso/crud-core`.
+3. Remove all calls to `setAcceptedDialects`, `detectDialect`, and `resolveDialect`, and remove `dialects` from `@Crud(...)` options.
+4. Remove `X-Crud-Dialect` header handling from clients and tests.
+5. Update clients that still send nestjsx query parameters (`fields`, `filter`, `join`, `sort`, `s`, `per_page`, `page`, `cache`, or non-parenthesised `or`) to PostgREST syntax (see [POSTGREST_SYNTAX.md](./POSTGREST_SYNTAX.md)).
+6. Update list consumers to read a bare JSON array plus `Content-Range` (with `Prefer: count=exact` when totals are needed).
+
+## Migrating from `@nestjsx/crud` 4.5.0 to `@apso/crud` 2.0.0
+
+Controller decorators, service inheritance, and DTO wiring remain compatible with `@nestjsx/crud` 4.5.0. Client HTTP read queries must use PostgREST syntax (see [POSTGREST_SYNTAX.md](./POSTGREST_SYNTAX.md)).
+
+### TL;DR
+
+1. Replace the `@nestjsx/*` packages in `package.json` with `@apso/*` `^2.0.0`.
+2. Swap package imports in controllers, services, and types.
+3. Replace deep imports from `@nestjsx/crud/lib/*` with public `@apso/crud` imports.
+4. Update HTTP read callers and tests from nestjsx query parameters to PostgREST syntax and bare JSON array responses.
+5. Build and run your tests.
+
+### 1. Packages
 
 ```diff
  // package.json
 -  "@nestjsx/crud": "4.5.0",
 -  "@nestjsx/crud-request": "4.5.0",
 -  "@nestjsx/crud-typeorm": "4.5.0",
-+  "@apso/crud": "^1.0.1",
-+  "@apso/crud-core": "^1.0.1",
-+  "@apso/crud-request": "^1.0.1",
-+  "@apso/crud-typeorm": "^1.0.1",
++  "@apso/crud": "^2.0.0",
++  "@apso/crud-core": "^2.0.0",
++  "@apso/crud-typeorm": "^2.0.0",
++  "@apso/postgrest-request": "^2.0.0",
 ```
 
-`@apso/crud-core` is the shared, framework-agnostic base; add it explicitly.
+`@apso/crud-core` provides the shared, framework-agnostic interfaces and types. `@apso/postgrest-request` is client-safe (no NestJS or TypeORM dependency) and parses PostgREST query strings.
 
-### Peer dependencies
+#### Peer dependencies
 
-`@apso/crud` supports **NestJS 9 and 10** (`@nestjs/common`/`core`
-`^9.0.0 || ^10.0.0`, `@nestjs/swagger` `^6 || ^7`, `typeorm` `^0.3.20+`,
-`reflect-metadata` `^0.1.13 || ^0.2`). No NestJS upgrade is required.
+`@apso/crud` `2.0.0` supports NestJS 9, 10, and 11 (`@nestjs/common` and `@nestjs/core` `^9.0.0 || ^10.0.0 || ^11.0.0`, `typeorm` `^0.3.20`, `reflect-metadata` `^0.1.13 || ^0.2.0`).
 
-`@apso/crud-request` is **client-safe** — it has no NestJS/TypeORM
-dependency, so it can also be bundled in a browser/SDK to build queries.
+### 2. Imports
 
-## 2. Imports
-
-Three whole-word replacements across your source tree:
+Replace package specifiers across your source tree:
 
 | From | To |
 |---|---|
 | `@nestjsx/crud` | `@apso/crud` |
 | `@nestjsx/crud-typeorm` | `@apso/crud-typeorm` |
-| `@nestjsx/crud-request` | `@apso/crud-request` |
+| `@nestjsx/crud-request` (types such as `ParsedRequestParams`, `SCondition`) | `@apso/crud-core` (or `@apso/crud`) |
+| `@nestjsx/crud-request` (query parsing) | `@apso/postgrest-request` (`PostgrestRequestParser`, `createPostgrestParser`, `parsePostgrest`) |
 
 ```bash
-# one-liner (macOS/BSD sed; use sed -i on GNU)
+# macOS/BSD sed; use sed -i on GNU
 grep -rl '@nestjsx/' src | xargs sed -i '' \
   -e 's|@nestjsx/crud-typeorm|@apso/crud-typeorm|g' \
-  -e 's|@nestjsx/crud-request|@apso/crud-request|g' \
+  -e 's|@nestjsx/crud-request|@apso/crud-core|g' \
   -e 's|@nestjsx/crud|@apso/crud|g'
 ```
 
-(Order matters: replace the longer specifiers first, as above.)
+Replace the longer specifiers before `@nestjsx/crud`.
 
-### The full exported surface
+#### Public exported surface
 
-Everything `@nestjsx/crud@4.5.0` exposes and that a typical consumer uses
-is re-exported under the same name:
+- **From `@apso/crud`:** `Crud`, `oneRowRoute`, `CrudController`, `CrudControllerBase`, `CrudAuth`, `CrudRequest`, `Override`, `ParsedRequest`, `ParsedBody`, `CreateManyDto`, `BaseRouteName`, `CrudValidationGroups`, `QueryOptions`, `CrudRequestInterceptor`, `extractParsedRequest`, `PostgrestRequestParser`, `createPostgrestParser`, `parsePostgrest`, `TypeOrmCrudService`, and core types/constants from `@apso/crud-core`.
+- **From `@apso/crud-typeorm`:** `TypeOrmCrudService` with protected members `repo`, `getSelect(parsed, options)`, and repository passthroughs `findOne` and `find`.
+- **From `@apso/crud-core`:** `ParsedRequestParams`, `SCondition`, `QueryOptions`, `CrudControllerOptions`, `FilterCondition`, `SortCondition`, `JoinCondition`, `SearchCondition`.
+- **From `@apso/postgrest-request`:** `PostgrestRequestParser`, `createPostgrestParser`, `parsePostgrest`.
 
-- **From `@apso/crud`:** `Crud`, `CrudController`, `CrudRequest`,
-  `Override`, `ParsedRequest`, `ParsedBody`, `CreateManyDto`,
-  `CrudValidationGroups`, `QueryOptions`, `CrudRequestInterceptor`.
-- **From `@apso/crud-typeorm`:** `TypeOrmCrudService` — with the same
-  protected members consumers override: `repo`, `getSelect(parsed,
-  options)`, and the repository passthroughs `findOne` / `find`.
-- **From `@apso/crud-request`:** `ParsedRequestParams`, `SCondition`.
-
-The autogen controller pattern works unchanged:
+The standard controller pattern works without structural changes:
 
 ```typescript
 @Crud({ model: { type: Post }, params: { id: { field: 'id', type: 'number', primary: true } } })
@@ -96,11 +116,43 @@ export class PostController implements CrudController<Post> {
 }
 ```
 
-### A key of more than one column
+```typescript
+@Injectable()
+export class PostService extends TypeOrmCrudService<Post> {
+  constructor(@InjectRepository(Post) repo: Repository<Post>) { super(repo); }
 
-The routes that address one row take their path from the `params` entries
-marked `primary`, one segment each, in the order they are declared. One
-primary param named `id` (or none) is `/:id`. Two give `/:bucket/:windowStart`:
+  getSelect(query: ParsedRequestParams, options: QueryOptions) {
+    return [...new Set(super.getSelect(query, options))];
+  }
+}
+```
+
+### 3. Deep imports
+
+Replace internal `@nestjsx/crud/lib/*` imports with public `@apso/crud` imports:
+
+```diff
+-import { CRUD_OPTIONS_METADATA } from '@nestjsx/crud/lib/constants';
++import { CRUD_OPTIONS_METADATA } from '@apso/crud';
+```
+
+`@apso/crud` re-exports `CRUD_OPTIONS_METADATA`, `CRUD_CONTROLLER_METADATA`, and `PARSED_CRUD_REQUEST_KEY` from its public entry.
+
+### 4. Build and test
+
+```bash
+npm install
+npm run build
+npm test
+```
+
+Update any read-query assertions to PostgREST syntax and bare JSON array list responses.
+
+## Key behaviors in `@apso/crud` 2.0.0
+
+### Composite primary keys
+
+Single-row routes derive their path from `params` entries marked `primary: true`, in declaration order. One primary param named `id` (or none) produces `/:id`. Two produce `/:bucket/:windowStart`:
 
 ```typescript
 @Crud({
@@ -115,131 +167,33 @@ export class RateLimitController {}
 // GET, PATCH, PUT, DELETE /rate-limits/:bucket/:windowStart
 ```
 
-`field` is the entity property. Every segment is part of the WHERE clause, so
-a request acts on the row the whole key names or answers 404.
+Each segment belongs to the `WHERE` clause, so the route acts on the row matching the full key or returns HTTP 404.
 
-### A create never replaces a row
+### Create never replaces an existing row
 
-A create, single or bulk, that names an existing primary key answers 409 and
-leaves the row as it was, for every caller. A bulk create that repeats a key
-answers 409 too, and saves none of its rows. nestjsx updates the row instead.
-To change a row, send a PATCH or a PUT to its route. A client that used POST
-as an upsert, or that repeats a POST with its own id, now gets 409.
+A single or bulk create that names an existing primary key returns HTTP 409 and leaves the existing row unchanged. A bulk create with duplicate keys also returns HTTP 409 and saves no rows. Use `PATCH` or `PUT` to update an existing row. Nested related rows named by key still update when the relation uses `cascade`.
 
-This is about the row of the create itself. A nested related row that the body
-names by its key is still updated, if the relation has `cascade`.
+### Missing parent relation returns HTTP 422
 
-### A link to a row that does not exist
+A create or update whose relation references a non-existent parent row returns HTTP 422:
 
-A create or an update whose link names a row that does not exist answers 422:
-`{ "code": "PARENT_NOT_FOUND", "message": "The Author of this row does not exist. Create it first." }`.
-nestjsx lets the database error through.
-
-### `@CrudAuth` insertOnly
-
-`insertOnly: (req) => boolean` marks a limited caller of an entity scoped some
-way `persist` does not express, such as through a parent row. It has the same
-effect on a create as a `persist` that pins a field: a primary key the database
-generates is dropped from the body.
-
-### A `timestamp` key on a server not on UTC
-
-A `timestamp` column with no time zone is written in the server's zone. A key
-or filter value sent as an instant with a zone, which is how a response
-returns the column (`2026-01-01T00:00:00.000Z`), is read the same way, so the
-value the API returned finds its row whatever zone the server runs in.
-
-### A key the caller sends, under `@CrudAuth` persist
-
-When `persist` pins a field, a create drops a primary key the database
-generates and keeps a key column the caller sends (a slug, a uuid with no
-default, the columns of a composite key). Such a create only adds a row: it
-answers 409 when a row already has the key, including a soft-deleted row and
-a row the caller's filter would not let it read, and that row is left as it
-was. When two requests create the same key at the same moment, one succeeds
-and the other gets 409 too. A relation object sent
-for a key column (`{ "kind": { "id": 1 } }` where `kindId` is in the key) is
-read as that column on a create and dropped on an update, so it cannot point
-the write at another row.
-
-```typescript
-@Injectable()
-export class PostService extends TypeOrmCrudService<Post> {
-  constructor(@InjectRepository(Post) repo: Repository<Post>) { super(repo); }
-
-  // Overrides that use `this.repo`, `getSelect`, findOne/find keep working.
-  getSelect(query: ParsedRequestParams, options: QueryOptions) {
-    return [...new Set(super.getSelect(query, options))];
-  }
-}
+```json
+{ "code": "PARENT_NOT_FOUND", "message": "The Author of this row does not exist. Create it first." }
 ```
 
-## 3. Deep imports
+### `@CrudAuth` `insertOnly` and caller-supplied keys under `persist`
 
-If you import from a `@nestjsx/crud` internal path, switch to the public
-entry. The one that appears in practice:
+- `insertOnly: (req) => boolean` marks a limited caller scoped outside `persist` (for example through a parent row). On create, database-generated primary keys are dropped from the body.
+- When `persist` pins a field, create drops database-generated primary keys and keeps caller-supplied key columns (such as a slug, non-default UUID, or composite key). Existing keys (including soft-deleted rows and rows outside the caller filter) return HTTP 409. A relation object sent for a key column is mapped on create and dropped on update.
 
-```diff
--import { CRUD_OPTIONS_METADATA } from '@nestjsx/crud/lib/constants';
-+import { CRUD_OPTIONS_METADATA } from '@apso/crud';
-```
+### Mutations and `timestamp` UTC handling
 
-`@apso/crud` re-exports the metadata keys (`CRUD_OPTIONS_METADATA`,
-`CRUD_CONTROLLER_METADATA`, `PARSED_CRUD_REQUEST_KEY`) from its public entry.
+- `PATCH` and `PUT` ignore primary key values in the request body so a row identity never changes.
+- Bulk create rejects an empty array with HTTP 400 and `{ "message": ["bulk should not be empty"] }`.
+- On create and replace, `@apso/crud` stores and echoes the exact UTC instant sent by the client rather than shifting it by the server local timezone (`apsoai/apso-packages#44`).
+- A `timestamp` column without time zone accepts an ISO instant with a zone so returned values match on subsequent lookups regardless of server timezone.
 
-## 4. Build and test
+## See also
 
-```bash
-npm install
-npm run build
-npm test
-```
-
-Your suite should pass with no assertion changes.
-
-## Behavior parity
-
-`@apso/crud` is verified against `@nestjsx/crud@4.5.0` by a differential
-test harness that issues an identical query corpus to both libraries and
-asserts byte-identical responses (status + body) — filter operators
-(incl. unprefixed forms and the `L` case-insensitive variants), the
-`filter`/`or` truth table, `s=` search trees, nested joins with the join
-allowlist, sort, pagination shapes, `fields` selection, and error/404
-semantics. Notable fidelity guarantees inherited from nestjsx:
-
-- `PATCH`/`PUT` ignore a primary key in the body (the target row's identity
-  never changes).
-- `fields=` combined with `join=` keeps the joined relation.
-- Unknown `fields=` columns are silently ignored (no 500).
-- `$inL`/`$notinL` lower only the column, comparing values as given.
-- Bulk create rejects an empty array with `400` and the class-validator body
-  shape `{ message: ["bulk should not be empty"] }`.
-- `getMany` returns a bare array when unpaginated, the envelope otherwise.
-
-### The one intentional delta: `timestamp` UTC handling (a correctness fix)
-
-Across the whole differential corpus there is exactly **one** behavioral
-difference from `@nestjsx/crud`, and it is deliberate. On create/replace,
-`@nestjsx/crud` echoes a posted UTC timestamp **shifted by the server's local
-timezone** (e.g. a posted `2026-07-04T00:00:00.000Z` comes back as
-`…T05:00:00.000Z` on a CDT host) — an artifact of the ValidationPipe + its
-generated DTOs' class-transformer date handling. `@apso/crud` echoes the
-**correct UTC instant the client sent**, and its stored value and subsequent
-reads are consistent with it.
-
-This is an **accepted, intentional divergence** — `@apso/crud` does not
-replicate the nestjsx timezone bug. In the parity corpus these create/replace
-cases are marked *expected divergences* (apso correct, nestjsx buggy), so the
-suite is at 147/147 with this delta documented rather than "matched."
-
-What this means for your migration: if your service reads back the plain UTC
-instant it sent, behavior improves (no more surprise shift). The only way to
-notice a change is if downstream code was *depending on* the nestjsx shift —
-unlikely, and a latent bug if so. Keep your existing DTOs and the round-trip
-is otherwise unchanged. (apsoai/apso-packages#44 — resolved by decision.)
-
-## Rollback
-
-The change is a mechanical import swap; reverting the `package.json` and
-import edits restores `@nestjsx/crud`. No schema or data migration is
-involved.
+- [POSTGREST_SYNTAX.md](./POSTGREST_SYNTAX.md) — supported PostgREST read syntax, headers, and HTTP 400 rules.
+- [migration-example.md](./migration-example.md) — illustrative controller and service migration example.
