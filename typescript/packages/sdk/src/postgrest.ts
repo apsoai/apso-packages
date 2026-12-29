@@ -1,16 +1,14 @@
 /**
- * PostgREST-js–compatible query builder (sdk#26).
+ * PostgREST-js-compatible query builder (sdk#26).
  *
- * A drop-in-shaped client for developers migrating off Supabase: same method
- * names and chaining as `@supabase/supabase-js`'s postgrest-js, serialized to
- * the Apso PostgREST dialect (apso-packages #36) and sent with the
- * `X-Crud-Dialect: postgrest` header. Returns the `{ data, error }` shape and
- * never throws — errors surface on `.error`.
+ * Uses the same method names and chaining as `@supabase/supabase-js`
+ * postgrest-js. Serializes queries to the Apso PostgREST syntax
+ * (apso-packages #36). Returns `{ data, error }` and never throws.
  *
- * Scope: the DATA/query layer only. Auth/storage/realtime are out of scope
- * (Apso auth is BetterAuth, not GoTrue). Operators map to what the Apso
- * dialect supports today; array/range/full-text operators (cs/cd/ov/fts) are
- * not yet in the dialect (apso-packages #54) and throw a clear error.
+ * Scope: data and query layer only. Auth, storage, and realtime are out of
+ * scope (Apso uses BetterAuth, not GoTrue). Array, range, and full-text
+ * operators (cs/cd/ov/fts) are not supported yet (apso-packages #54) and
+ * throw an error.
  */
 
 export interface PostgrestError {
@@ -152,7 +150,7 @@ export class PostgrestFilterBuilder<T> implements PromiseLike<PostgrestResponse<
   }
 
   private async execute(): Promise<PostgrestResponse<T>> {
-    const headers: Record<string, string> = { 'X-Crud-Dialect': 'postgrest' };
+    const headers: Record<string, string> = {};
     const prefer: string[] = [];
     if (this.wantCount) prefer.push('count=exact');
     // A write that also selects wants the affected rows back.

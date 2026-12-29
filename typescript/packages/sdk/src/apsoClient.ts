@@ -376,7 +376,7 @@ class ApsoClient {
     // in Content-Range; it is returned in the envelope findMany() always had.
     let contentRange: string | null = null;
     const body = await this.request<any>('get', `${resource}${queryString}`, undefined, undefined, {
-      headers: { 'X-Crud-Dialect': 'postgrest', Prefer: 'count=exact' },
+      headers: { Prefer: 'count=exact' },
       onHeaders: get => { contentRange = get('content-range'); },
     });
     const data = (Array.isArray(body) && contentRange ? this.toPage(body, contentRange, params) : body) as T;
