@@ -30,7 +30,11 @@ jobs:
           cache-dependency-path: typescript/package-lock.json
       - run: npm ci
       - run: npm run build
+      - run: npm run lint
       - run: npm test # every workspace, including @apso/sdk
       - name: Release version guard
         working-directory: .
         run: bash .github/scripts/test-version-guard.sh
+      - name: Retired package guard tests
+        working-directory: .
+        run: node --test features/166.test.cjs
