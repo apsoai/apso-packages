@@ -12,7 +12,6 @@ each package checks whether its directory changed since that package's last rele
 |---|---|---|---|
 | `@apso/domain-events` | `typescript/packages/domain-events/` | `ts-domain-events-vX.Y.Z` | npm |
 | `@apso/crud-core` | `typescript/packages/crud-core/` | `ts-crud-core-vX.Y.Z` | npm |
-| `@apso/crud-request` | `typescript/packages/crud-request/` | `ts-crud-request-vX.Y.Z` | npm |
 | `@apso/postgrest-request` | `typescript/packages/postgrest-request/` | `ts-postgrest-request-vX.Y.Z` | npm |
 | `@apso/crud-typeorm` | `typescript/packages/crud-typeorm/` | `ts-crud-typeorm-vX.Y.Z` | npm |
 | `@apso/crud` | `typescript/packages/crud/` | `ts-crud-vX.Y.Z` | npm |
@@ -22,6 +21,8 @@ each package checks whether its directory changed since that package's last rele
 | `@apso/logging` | `typescript/packages/logging/` | `ts-logging-vX.Y.Z` | npm |
 | `apso-domain-events` | `python/packages/domain-events/` | `py-domain-events-vX.Y.Z` | PyPI |
 | `domainevents` (Go) | `go/domainevents/` | `go/domainevents/vX.Y.Z` | Go proxy (tag only) |
+
+`@apso/crud-request` is deprecated on npm and `@apso/postgrest-request` replaces it. This repository no longer contains or publishes `@apso/crud-request`.
 
 If a package changed, it is:
 1. **Version-bumped** from the commit messages since its last tag — `feat:` → minor,
@@ -48,7 +49,7 @@ and pushed with the default token, so it never re-triggers the workflow.
 ## One-time setup
 
 - **npm:** **Trusted Publishing** (GitHub OIDC), no token. On npmjs.com, for *each* package
-  (`@apso/domain-events`, `@apso/crud-core`, `@apso/crud-request`, `@apso/postgrest-request`,
+  (`@apso/domain-events`, `@apso/crud-core`, `@apso/postgrest-request`,
   `@apso/crud-typeorm`, `@apso/crud`, `@apso/sdk`, `@apso/schema-tools`, `@apso/mcp`, `@apso/logging`) → Settings → Trusted Publisher → GitHub
   Actions: organization `apsoai`, repository `apso-packages`, workflow filename
   `auto-release.yml`, no environment, with npm publish allowed. Once a release succeeds via

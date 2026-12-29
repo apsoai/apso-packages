@@ -28,7 +28,6 @@ module.exports = {
   moduleNameMapper: {
     '^@apso/crud$': `${PKGS}/crud/src/index.ts`,
     '^@apso/crud-core$': `${PKGS}/crud-core/src/index.ts`,
-    '^@apso/crud-request$': `${PKGS}/crud-request/src/index.ts`,
     '^@apso/crud-typeorm$': `${PKGS}/crud-typeorm/src/index.ts`,
     '^@apso/postgrest-request$': `${PKGS}/postgrest-request/src/index.ts`,
     // test/sdk.spec.ts skips until the SDK's entity()/get() speak PostgREST (its own PR).

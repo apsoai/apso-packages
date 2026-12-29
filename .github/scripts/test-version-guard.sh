@@ -44,6 +44,47 @@ else
   fail=1
 fi
 
+# Retired package checks: auto-release.sh and RELEASING.md exclude @apso/crud-request,
+# and check-order rejects a release configuration that restores the retired package.
+if grep -qE "CRUDREQ|crud-request" "$S"; then
+  echo "FAIL auto-release.sh must not list retired CRUDREQ/crud-request"
+  fail=1
+else
+  echo "ok   auto-release.sh excludes retired crud-request"
+fi
+
+RESTORED="$T/auto-release-restored.sh"
+node -e '
+  const fs = require("fs");
+  const src = fs.readFileSync(process.argv[1], "utf8");
+  const target = "  \"CRUDCORE|typescript/packages/crud-core|ts-crud-core-v|npm|@apso/crud-core\"";
+  if (!src.includes(target)) process.exit(2);
+  const restored = src.replace(
+    target,
+    target + "\n  \"CRUDREQ|typescript/packages/crud-request|ts-crud-request-v|npm|@apso/crud-request\""
+  );
+  fs.writeFileSync(process.argv[2], restored);
+' "$S" "$RESTORED"
+if (cd "$REPO_ROOT" && bash "$RESTORED" check-order >/dev/null 2>&1); then
+  echo "FAIL check-order should reject a release configuration that restores crud-request"
+  fail=1
+else
+  echo "ok   check-order rejects restored retired crud-request"
+fi
+
+if grep -Fq "| \`@apso/crud-request\` |" "$REPO_ROOT/RELEASING.md"; then
+  echo "FAIL RELEASING.md package table must exclude @apso/crud-request"
+  fail=1
+elif grep -Fq "\`@apso/crud-core\`, \`@apso/crud-request\`" "$REPO_ROOT/RELEASING.md"; then
+  echo "FAIL RELEASING.md Trusted Publisher list must exclude @apso/crud-request"
+  fail=1
+elif ! grep -Fq "\`@apso/crud-request\` is deprecated on npm and \`@apso/postgrest-request\` replaces it." "$REPO_ROOT/RELEASING.md"; then
+  echo "FAIL RELEASING.md must state that @apso/crud-request is deprecated on npm and @apso/postgrest-request replaces it"
+  fail=1
+else
+  echo "ok   RELEASING.md excludes retired crud-request and notes replacement"
+fi
+
 # check-deps: gate publishing when a workspace dependency failed or is unpublished.
 mkdir -p "$T/fakebin" "$T/dep-check"
 cat >"$T/fakebin/npm" <<'EOF'
@@ -82,7 +123,6 @@ fi
 SIM="$T/sim-repo"
 mkdir -p "$SIM/typescript/packages/domain-events" \
          "$SIM/typescript/packages/crud-core" \
-         "$SIM/typescript/packages/crud-request" \
          "$SIM/typescript/packages/postgrest-request" \
          "$SIM/typescript/packages/crud-typeorm" \
          "$SIM/typescript/packages/crud" \
@@ -98,9 +138,6 @@ EOF
 cat >"$SIM/typescript/packages/crud-core/package.json" <<'EOF'
 {"name":"@apso/crud-core","version":"1.2.0"}
 EOF
-cat >"$SIM/typescript/packages/crud-request/package.json" <<'EOF'
-{"name":"@apso/crud-request","version":"1.0.2","dependencies":{"@apso/crud-core":"^1.2.0"}}
-EOF
 cat >"$SIM/typescript/packages/postgrest-request/package.json" <<'EOF'
 {"name":"@apso/postgrest-request","version":"1.1.0","dependencies":{"@apso/crud-core":"^1.2.0"}}
 EOF
@@ -108,7 +145,7 @@ cat >"$SIM/typescript/packages/crud-typeorm/package.json" <<'EOF'
 {"name":"@apso/crud-typeorm","version":"1.2.1","dependencies":{"@apso/crud-core":"^1.2.0"}}
 EOF
 cat >"$SIM/typescript/packages/crud/package.json" <<'EOF'
-{"name":"@apso/crud","version":"1.2.0","dependencies":{"@apso/crud-core":"^1.2.0","@apso/crud-request":"^1.0.2","@apso/crud-typeorm":"^1.2.1","@apso/postgrest-request":"^1.1.0"}}
+{"name":"@apso/crud","version":"1.2.0","dependencies":{"@apso/crud-core":"^1.2.0","@apso/crud-typeorm":"^1.2.1","@apso/postgrest-request":"^1.1.0"}}
 EOF
 cat >"$SIM/typescript/packages/sdk/package.json" <<'EOF'
 {"name":"@apso/sdk","version":"2.0.0"}
@@ -134,7 +171,6 @@ touch "$SIM/go/domainevents/go.mod"
   git commit -qm "chore: initial"
   git tag ts-domain-events-v0.2.0
   git tag ts-crud-core-v1.2.0
-  git tag ts-crud-request-v1.0.2
   git tag ts-postgrest-request-v1.1.0
   git tag ts-crud-typeorm-v1.2.1
   git tag ts-crud-v1.2.0
@@ -148,7 +184,7 @@ touch "$SIM/go/domainevents/go.mod"
 {"name":"@apso/crud-typeorm","version":"1.3.0","dependencies":{"@apso/crud-core":"^1.2.0"}}
 EOF
   cat >typescript/packages/crud/package.json <<'EOF'
-{"name":"@apso/crud","version":"1.3.0","dependencies":{"@apso/crud-core":"^1.2.0","@apso/crud-request":"^1.0.2","@apso/crud-typeorm":"^1.3.0","@apso/postgrest-request":"^1.1.0"}}
+{"name":"@apso/crud","version":"1.3.0","dependencies":{"@apso/crud-core":"^1.2.0","@apso/crud-typeorm":"^1.3.0","@apso/postgrest-request":"^1.1.0"}}
 EOF
   cat >typescript/packages/mcp/package.json <<'EOF'
 {"name":"@apso/mcp","version":"0.4.0"}
@@ -183,7 +219,7 @@ case "\$1" in
     fi
     if [ "\$3" = "version" ]; then
       case "\$2" in
-        @apso/crud-core@^1.2.0|@apso/crud-request@^1.0.2|@apso/postgrest-request@^1.1.0)
+        @apso/crud-core@^1.2.0|@apso/postgrest-request@^1.1.0)
           echo "1.0.0"; exit 0 ;;
         *) exit 1 ;;
       esac
@@ -248,7 +284,7 @@ case "\$1" in
     fi
     if [ "\$3" = "version" ]; then
       case "\$2" in
-        @apso/crud-core@^1.2.0|@apso/crud-request@^1.0.2|@apso/postgrest-request@^1.1.0)
+        @apso/crud-core@^1.2.0|@apso/postgrest-request@^1.1.0)
           echo "1.0.0"; exit 0 ;;
         *) exit 1 ;;
       esac

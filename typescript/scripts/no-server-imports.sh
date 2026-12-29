@@ -5,8 +5,8 @@
 #   2. manifest deps    — @nestjs/*, typeorm, or rxjs in dependencies /
 #                          peerDependencies (a browser/SDK `npm install` of this
 #                          package would otherwise demand a server framework)
-# @apso/crud-request (+ its dep @apso/crud-core, + @apso/postgrest-request) are
-# bundled into the browser SDK, so both leaks break client usage (#37).
+# @apso/postgrest-request and its dependency @apso/crud-core stay client-safe
+# for browser and SDK consumers, so both leaks break client usage (#37).
 set -uo pipefail
 pkg="${1:?usage: no-server-imports.sh <package-dir-name>}"
 root="$(cd "$(dirname "$0")/../packages/$pkg" 2>/dev/null && pwd || true)"

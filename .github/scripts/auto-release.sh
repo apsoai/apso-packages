@@ -20,13 +20,12 @@ set -uo pipefail
 PHASE="${1:?usage: auto-release.sh prepare|finalize}"
 
 # id | path | tag-prefix | type | registry name (npm / PyPI)
-# npm entries are ordered by dependency: crud-core before crud-request and
-# crud-typeorm, which come before crud (matters for a coherent first release).
+# npm entries are ordered by dependency: crud-core before crud-typeorm and
+# postgrest-request, which come before crud (matters for a coherent first release).
 # Publish TypeORM operator support before the PostgREST parser uses it.
 PKGS=(
   "TS|typescript/packages/domain-events|ts-domain-events-v|npm|@apso/domain-events"
   "CRUDCORE|typescript/packages/crud-core|ts-crud-core-v|npm|@apso/crud-core"
-  "CRUDREQ|typescript/packages/crud-request|ts-crud-request-v|npm|@apso/crud-request"
   "CRUDTORM|typescript/packages/crud-typeorm|ts-crud-typeorm-v|npm|@apso/crud-typeorm"
   "PGREQ|typescript/packages/postgrest-request|ts-postgrest-request-v|npm|@apso/postgrest-request"
   "CRUD|typescript/packages/crud|ts-crud-v|npm|@apso/crud"
@@ -37,7 +36,7 @@ PKGS=(
   "PY|python/packages/domain-events|py-domain-events-v|pypi|apso-domain-events"
   "GO|go/domainevents|go/domainevents/v|go|"
 )
-ALL_IDS="TS CRUDCORE CRUDREQ CRUDTORM PGREQ CRUD SDK SCHEMATOOLS MCP LOGGING PY GO"
+ALL_IDS="TS CRUDCORE CRUDTORM PGREQ CRUD SDK SCHEMATOOLS MCP LOGGING PY GO"
 
 bump_semver() { # <x.y.z> <major|minor|patch>
   local IFS=.; read -r MA MI PA <<<"$1"
@@ -169,7 +168,10 @@ verify_pkg_order() {
   for entry in "${PKGS[@]}"; do
     IFS='|' read -r ID PATH_ PREFIX TYPE NPM_NAME <<<"$entry"
     [ "$TYPE" = npm ] || continue
-    [ -f "$PATH_/package.json" ] || continue
+    if [ ! -f "$PATH_/package.json" ]; then
+      echo "::error::PKGS entry $NPM_NAME ($ID) is missing $PATH_/package.json" >&2
+      return 1
+    fi
     while IFS= read -r dep; do
       [ -n "$dep" ] || continue
       if grep -Fqx "$dep" <<<"$all_names" && ! grep -Fqx "$dep" <<<"$seen"; then

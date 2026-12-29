@@ -116,10 +116,9 @@ test('[142.4] Keep the release version guard checks green', () => {
 const SIM_PACKAGES = {
   'domain-events': '{"name":"@apso/domain-events","version":"0.2.0"}',
   'crud-core': '{"name":"@apso/crud-core","version":"1.2.0"}',
-  'crud-request': '{"name":"@apso/crud-request","version":"1.0.2","dependencies":{"@apso/crud-core":"^1.2.0"}}',
   'postgrest-request': '{"name":"@apso/postgrest-request","version":"1.1.0","dependencies":{"@apso/crud-core":"^1.2.0"}}',
   'crud-typeorm': '{"name":"@apso/crud-typeorm","version":"1.2.1","dependencies":{"@apso/crud-core":"^1.2.0"}}',
-  crud: '{"name":"@apso/crud","version":"1.2.0","dependencies":{"@apso/crud-core":"^1.2.0","@apso/crud-request":"^1.0.2","@apso/crud-typeorm":"^1.2.1","@apso/postgrest-request":"^1.1.0"}}',
+  crud: '{"name":"@apso/crud","version":"1.2.0","dependencies":{"@apso/crud-core":"^1.2.0","@apso/crud-typeorm":"^1.2.1","@apso/postgrest-request":"^1.1.0"}}',
   sdk: '{"name":"@apso/sdk","version":"2.0.0"}',
   'schema-tools': '{"name":"@apso/schema-tools","version":"0.2.3"}',
   mcp: '{"name":"@apso/mcp","version":"0.3.0"}',
@@ -128,7 +127,6 @@ const SIM_PACKAGES = {
 const SIM_TAGS = [
   'ts-domain-events-v0.2.0',
   'ts-crud-core-v1.2.0',
-  'ts-crud-request-v1.0.2',
   'ts-postgrest-request-v1.1.0',
   'ts-crud-typeorm-v1.2.1',
   'ts-crud-v1.2.0',
