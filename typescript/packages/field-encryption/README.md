@@ -97,6 +97,10 @@ class TenantKeyService {
   getCurrentIndexKey(tenantId: string): Promise<{ key: Buffer; keyVersion: number }>;
   getDataKey(tenantId: string, keyVersion: number): Promise<Buffer>;
   getIndexKey(tenantId: string, keyVersion: number): Promise<Buffer>;
+  getLatestDataKeyVersion(tenantId: string): Promise<number | undefined>;
+  getLatestIndexKeyVersion(tenantId: string): Promise<number | undefined>;
+  getFreshCurrentDataKey(tenantId: string): Promise<{ key: Buffer; keyVersion: number }>;
+  getFreshCurrentIndexKey(tenantId: string): Promise<{ key: Buffer; keyVersion: number }>;
   getLookupIndexKeys(tenantId: string): Promise<{ key: Buffer; keyVersion: number }[]>;
   rotateTenantKey(tenantId: string): Promise<RotatedTenantKeys>;
 }
@@ -192,12 +196,77 @@ Filter by the tenant and the matching `<field>_bidx` property.
 > const rows = await notes.find({ where: { tenantId, privateText_bidx: In(indexes) } });
 > ```
 >
-> Existing untouched `v1` rows remain readable via their stored `v1:1:` envelope key version, but they stop matching blind-index lookups until backfilled (issue #168) or re-saved.
+> Existing untouched `v1` rows remain readable via their stored `v1:1:` envelope key version, but they stop matching blind-index lookups until `backfillEntity` updates them (see [Backfill and verification](#backfill-and-verification)) or the rows are re-saved.
 
 The Nest module uses the default DataSource unless you supply `dataSourceToken`.
 The module creates the configured KMS provider and the TypeORM tenant key store.
 Supply `keys` to use a separate tenant key service.
 Reserve connections for key-store queries when application writes use the same pool.
+
+## Backfill and verification
+
+Use `subscriber.backfillEntity(entity, { batchSize })` and `subscriber.verifyBackfill(entity)` to encrypt legacy plaintext rows and re-encrypt rows that use older key versions.
+
+```ts
+import type { BackfillOptions, BackfillResult } from '@apso/field-encryption/nestjs';
+
+const result: BackfillResult = await subscriber.backfillEntity('Contact', { batchSize: 100 });
+// result: { scanned: number, updated: number, batches: number }
+
+const remaining: number = await subscriber.verifyBackfill('Contact');
+```
+
+Both `BackfillOptions` and `BackfillResult` are exported from `@apso/field-encryption/typeorm` and `@apso/field-encryption/nestjs`.
+
+### Behavior
+
+- `backfillEntity(entity, { batchSize })` scans raw rows via `dataSource.query` in ascending primary-key order using bounded keyset batches (`batchSize` must be a positive safe integer). No `QueryRunner` stays held across key-store or KMS calls.
+- Identifiers resolve from `metadata.schema ?? driver.options.schema` and `metadata.tableName`, escaped with `driver.escape(...)`, without splitting `metadata.tablePath` on `.`.
+- Raw queries bypass `afterLoad`, include `select: false` columns, and include soft-deleted rows.
+- Supported scalar primary key types (via `driver.normalizeType`):
+  - Direct bind: `text`, `character varying`, `varchar`, `character`, `char`, `citext`, `uuid`, `integer`, `int`, `int4`, `smallint`, `int2`, `bigint`, `int8`, `numeric`, `decimal`.
+  - Lossless text cast: `timestamp`, `timestamp without time zone` (`::text` / `::timestamp`), `timestamp with time zone`, `timestamptz` (`::text` / `::timestamptz`), `date` (`::text` / `::date`).
+  - Any other primary key type throws `FieldEncryptionError('Unsupported primary key column type')`.
+- Each batch clears its per-batch latest-version maps and reads `getLatestDataKeyVersion` and `getLatestIndexKeyVersion` directly from the store instead of the TTL cache. Missing keys are created via `getFreshCurrentDataKey` and `getFreshCurrentIndexKey`, bypassing `readCurrent`.
+- `backfillEntity` computes all crypto operations outside the write transaction and executes all `UPDATE` statements for a batch inside one `dataSource.transaction` via `manager.query` with `RETURNING 1`. Earlier batches stay committed if a later batch fails.
+- Each `UPDATE` emits only changed columns in `SET` and guards all primary keys, the raw tenant column, and all manifest encrypted and `<field>_bidx` columns (`IS NOT DISTINCT FROM`) in `WHERE`. Concurrent writes win and are not counted in `updated`.
+- If only `<field>_bidx` is missing, malformed, or on an older index key version, `backfillEntity` authenticates the current envelope, refreshes only `<field>_bidx`, and keeps the stored envelope unchanged.
+- `null` protected fields stay `null` without requiring tenant keys. If a `null` field carries a non-null `<field>_bidx`, `backfillEntity` clears `<field>_bidx` to `null` without requiring a tenant key.
+- Strings matching `/^v[0-9]+:/` that fail `isEncrypted` (including malformed `v1:` envelopes and unsupported formats such as `v2:`) are rejected with `FieldEncryptionError` without writing. Empty string `""` is encrypted as plaintext.
+- Missing key rules:
+  - A valid `v1` envelope with no stored data key (or with a version higher than the store's latest version after one refresh) throws `FieldEncryptionError('key version not found')` without creating keys or downgrading.
+  - A row with a non-null `<field>_bidx` and no stored index key throws `FieldEncryptionError('key version not found')` without creating an index key.
+  - A blind-index version higher than the store's latest index version after one refresh throws `FieldEncryptionError('key version not found')`.
+  - A missing version 1 index key for an encrypted row with a `null` `<field>_bidx` is created only after `decryptValue` authenticates the envelope and the full batch passes validation and authentication.
+- `backfillEntity` zeroes every temporary key `Buffer` copy in a `finally` block, including on error paths.
+- `FieldEncryptionError` messages never include plaintext, ciphertext, blind indexes, keys, wrapped keys, or tenant IDs. Database and KMS errors propagate unchanged.
+
+### Logging controls
+
+- Bound SQL parameters for raw compare-and-swap statements can include legacy plaintext and tenant IDs.
+- TypeORM query loggers and `QueryFailedError.parameters` can record those bound parameters.
+- Disable TypeORM query and parameter logging while running `backfillEntity`.
+- Redact `QueryFailedError.parameters` before logging database errors.
+
+### Verification scope
+
+- `verifyBackfill(entity)` is read-only. It scans in bounded batches of 500 rows, never calls KMS, never creates keys, and never writes rows.
+- It counts each row at most once, even when multiple manifest fields need backfill.
+- `verifyBackfill(entity)` checks **format and key version only**. It does not decrypt current-version envelopes or recompute current-version blind indexes.
+- A row counts as remaining when any manifest field holds a non-string non-null value, a non-null value with a null or empty transformed tenant ID, plaintext (including `""`), a malformed or unsupported `v<n>:` envelope, a valid `v1` envelope without a matching latest data key version, a `blindIndex: true` field with a non-null value and missing or mismatched blind index version, or a `null` value with a non-null raw `<field>_bidx`.
+
+### Cutover steps before removing legacy plaintext storage
+
+1. Pause key rotations.
+2. Drain active transactions and enable a write fence covering all writers (including legacy plaintext writers).
+3. Restart writers or wait at least `cacheTtlMs` before allowing writes again, so no writer retains stale cached key versions.
+4. Run `backfillEntity(entity, { batchSize })` until completion while the write fence and rotation pause hold.
+5. Run `verifyBackfill(entity)` and confirm it returns `0` while the write fence and rotation pause hold.
+6. Run a separate integrity check if current-version ciphertexts or blind indexes need cryptographic verification.
+7. Remove legacy plaintext storage in a follow-up migration before removing the write fence.
+8. Resume writes and rotations.
+
+> **Note:** Remember the two-version blind index lookup window for `blindIndexesFor`. After two rotations (`v1 -> v2 -> v3`), untouched `v1` rows stop matching blind-index searches until `backfillEntity` updates them.
 
 ## LocalDevKmsProvider
 
@@ -252,3 +321,4 @@ Install the SDK in the service: `npm install @google-cloud/kms`.
 - `KmsProvider` has no encryption context argument yet.
 - An expired key stays in process memory until the next read of that cache entry or until garbage collection.
 - The cache cannot erase copies of a key that callers keep.
+- Historical key lookups (`getDataKey` and `getIndexKey`) serve cached entries until the configured TTL expires without re-querying the key store on each hit. If a historical key row is deleted or replaced in storage, cached processes continue serving the cached key until its TTL elapses.

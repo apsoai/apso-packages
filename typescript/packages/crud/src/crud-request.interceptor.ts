@@ -71,8 +71,10 @@ export class CrudRequestInterceptor implements NestInterceptor {
     const res = context.switchToHttp().getResponse();
     try {
       const rawQuery = request.query ?? {};
-      for (const key of Object.keys(rawQuery)) {
-        if (isNestjsxParam(key, rawQuery[key])) {
+      for (const [name, value] of Object.entries(rawQuery)) {
+        // Express 5 keeps the brackets in array parameter names.
+        const key = name.endsWith('[]') ? name.slice(0, -2) : name;
+        if (isNestjsxParam(key, value)) {
           throw new RequestQueryException(
             `The '${key}' query parameter is nestjsx syntax, and this route accepts the PostgREST ` +
               `query syntax only. Use ${POSTGREST_EQUIVALENT[key]}.`,

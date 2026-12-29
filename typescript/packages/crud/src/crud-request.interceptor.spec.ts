@@ -305,6 +305,13 @@ describe('CrudRequestInterceptor PostgREST-only (#149)', () => {
     expect(bytes.request[PARSED_CRUD_REQUEST_KEY].parsed.offset).toBe(0);
   });
 
+  it('names the filter parameter when Express 5 preserves array brackets', () => {
+    const { context } = makeContext({ 'filter[]': 'id||$notnull' });
+    expect(() => interceptor.intercept(context, next)).toThrow(
+      "'filter' query parameter is nestjsx syntax, and this route accepts the PostgREST",
+    );
+  });
+
   it('does not treat inherited Object.prototype keys as nestjsx parameters', () => {
     const { context } = makeContext({ toString: 'foo' });
     expect(() => interceptor.intercept(context, next)).toThrow(

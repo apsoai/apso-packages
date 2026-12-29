@@ -10,7 +10,7 @@
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.json",
     "dev": "tsc --watch",
-    "test": "NODE_OPTIONS='--experimental-vm-modules' jest",
+    "test": "node -e \"const r = require('child_process').spawnSync(process.execPath, ['--experimental-vm-modules', require.resolve('jest/bin/jest'), ...process.argv.slice(1)], { stdio: 'inherit' }); if (r.error) { console.error(r.error); process.exit(1); } process.exit(r.status === null ? 1 : r.status);\" --",
     "test:watch": "jest --watch",
     "lint": "tsc -p tsconfig.json --noEmit",
     "clean": "rm -rf dist"

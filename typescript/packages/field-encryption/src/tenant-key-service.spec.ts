@@ -969,6 +969,501 @@ describe('TenantKeyService', () => {
       }
     },
   );
+
+  function createDeferred() {
+    let resolve!: () => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<void>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function flushMicrotasksAndTurn(): Promise<void> {
+    return new Promise((resolve) => setImmediate(resolve));
+  }
+
+  it('[159.1] reuses a cached key version in loadCurrent', async () => {
+    const { kms, store, clock, service } = setup({ cacheTtlMs: 60000 });
+    const v1 = await seed(kms, store, 'data', 'tenantA', 1);
+
+    const fromGet = await service.getDataKey('tenantA', 1);
+    clock.t += 59999;
+    const firstCurrent = await service.getCurrentDataKey('tenantA');
+    expect(firstCurrent.keyVersion).toBe(1);
+    expect(firstCurrent.key.equals(fromGet)).toBe(true);
+    expect(firstCurrent.key).not.toBe(fromGet);
+    expect(kms.unwrapCalls).toHaveLength(1);
+    firstCurrent.key[0] ^= 0xff;
+    expect(fromGet.equals(v1)).toBe(true);
+
+    clock.t += 1;
+    const secondCurrent = await service.getCurrentDataKey('tenantA');
+    expect(secondCurrent.keyVersion).toBe(1);
+    expect(kms.unwrapCalls).toHaveLength(2);
+
+    clock.t += 60000;
+    const secondGet = await service.getDataKey('tenantA', 1);
+    clock.t += 59999;
+    const thirdCurrent = await service.getCurrentDataKey('tenantA');
+    expect(thirdCurrent.keyVersion).toBe(1);
+    expect(thirdCurrent.key.equals(secondGet)).toBe(true);
+    expect(thirdCurrent.key).not.toBe(secondGet);
+    expect(kms.unwrapCalls).toHaveLength(3);
+
+    clock.t += 1;
+    const fourthCurrent = await service.getCurrentDataKey('tenantA');
+    expect(fourthCurrent.keyVersion).toBe(1);
+    expect(kms.unwrapCalls).toHaveLength(4);
+  });
+
+  it('[159.2] coalesces loadCurrent onto an in-flight explicit version load', async () => {
+    const { kms, store, clock } = setup({ cacheTtlMs: 60000 });
+    const v1 = await seed(kms, store, 'data', 'tenantA', 1);
+    const entered = createDeferred();
+    const release = createDeferred();
+    let pauseNext = true;
+
+    const controlledKms: KmsProvider = {
+      wrapKey: (dataKey) => kms.wrapKey(dataKey),
+      unwrapKey: async (wrappedKey) => {
+        if (pauseNext) {
+          pauseNext = false;
+          entered.resolve();
+          await release.promise;
+        }
+        return kms.unwrapKey(wrappedKey);
+      },
+    };
+    const service = new TenantKeyService({ kms: controlledKms, store, cacheTtlMs: 60000, now: clock.now });
+
+    const versionPromise = service.getDataKey('tenantA', 1);
+    await entered.promise;
+    const currentPromise = service.getCurrentDataKey('tenantA');
+    await flushMicrotasksAndTurn();
+
+    release.resolve();
+    const [versionKey, current] = await Promise.all([versionPromise, currentPromise]);
+    expect(current.keyVersion).toBe(1);
+    expect(current.key.equals(versionKey)).toBe(true);
+    expect(current.key).not.toBe(versionKey);
+    expect(kms.unwrapCalls).toHaveLength(1);
+    current.key[0] ^= 0xff;
+    expect(versionKey.equals(v1)).toBe(true);
+
+    const again = await service.getCurrentDataKey('tenantA');
+    expect(again.keyVersion).toBe(1);
+    expect(again.key.equals(v1)).toBe(true);
+    expect(kms.unwrapCalls).toHaveLength(1);
+  });
+
+  it('[159.3] coalesces an explicit version request onto an in-flight loadCurrent unwrap', async () => {
+    const { kms, store, clock } = setup({ cacheTtlMs: 60000 });
+    const v1 = await seed(kms, store, 'data', 'tenantA', 1);
+    const entered = createDeferred();
+    const release = createDeferred();
+    let pauseNext = true;
+
+    const controlledKms: KmsProvider = {
+      wrapKey: (dataKey) => kms.wrapKey(dataKey),
+      unwrapKey: async (wrappedKey) => {
+        if (pauseNext) {
+          pauseNext = false;
+          entered.resolve();
+          await release.promise;
+        }
+        return kms.unwrapKey(wrappedKey);
+      },
+    };
+    const service = new TenantKeyService({ kms: controlledKms, store, cacheTtlMs: 60000, now: clock.now });
+
+    const currentPromise = service.getCurrentDataKey('tenantA');
+    await entered.promise;
+    const versionPromise = service.getDataKey('tenantA', 1);
+    await flushMicrotasksAndTurn();
+
+    release.resolve();
+    const [current, versionKey] = await Promise.all([currentPromise, versionPromise]);
+    expect(current.keyVersion).toBe(1);
+    expect(current.key.equals(versionKey)).toBe(true);
+    expect(current.key).not.toBe(versionKey);
+    expect(kms.unwrapCalls).toHaveLength(1);
+    versionKey[0] ^= 0xff;
+    expect(current.key.equals(v1)).toBe(true);
+
+    const again = await service.getDataKey('tenantA', 1);
+    expect(again.equals(v1)).toBe(true);
+    expect(kms.unwrapCalls).toHaveLength(1);
+  });
+
+  it('[159.4] rejects both callers and skips the cache when a shared KMS unwrap fails', async () => {
+    const { kms, store, clock } = setup({ cacheTtlMs: 60000 });
+    const v1 = await seed(kms, store, 'data', 'tenantA', 1);
+
+    let entered = createDeferred();
+    let release = createDeferred();
+    let pauseNext = true;
+    let rejection: Error | undefined;
+    let shortKey = false;
+
+    const controlledKms: KmsProvider = {
+      wrapKey: (dataKey) => kms.wrapKey(dataKey),
+      unwrapKey: async (wrappedKey) => {
+        if (pauseNext) {
+          pauseNext = false;
+          entered.resolve();
+          await release.promise;
+          if (rejection) {
+            const err = rejection;
+            rejection = undefined;
+            kms.unwrapCalls.push(wrappedKey);
+            throw err;
+          }
+          if (shortKey) {
+            shortKey = false;
+            const key = await kms.unwrapKey(wrappedKey);
+            return key.subarray(0, 16);
+          }
+        }
+        return kms.unwrapKey(wrappedKey);
+      },
+    };
+    const service = new TenantKeyService({ kms: controlledKms, store, cacheTtlMs: 60000, now: clock.now });
+
+    // 1. loadCurrent starts first, getDataKey joins, unwrapKey rejects.
+    const authErr1 = new FieldEncryptionError('authentication failed');
+    rejection = authErr1;
+    const current1 = service.getCurrentDataKey('tenantA');
+    await entered.promise;
+    const version1 = service.getDataKey('tenantA', 1);
+    await flushMicrotasksAndTurn();
+    release.resolve();
+    const [errCurrent1, errVersion1] = await Promise.all([caught(current1), caught(version1)]);
+    expect(errCurrent1).toBe(authErr1);
+    expect(errVersion1).toBe(authErr1);
+    expect(errCurrent1).toBeInstanceOf(FieldEncryptionError);
+    expect(errCurrent1.message).toContain('authentication failed');
+    expect(kms.unwrapCalls).toHaveLength(1);
+
+    // 2. getDataKey starts first, loadCurrent joins, unwrapKey rejects.
+    entered = createDeferred();
+    release = createDeferred();
+    pauseNext = true;
+    const authErr2 = new FieldEncryptionError('authentication failed');
+    rejection = authErr2;
+    const version2 = service.getDataKey('tenantA', 1);
+    await entered.promise;
+    const current2 = service.getCurrentDataKey('tenantA');
+    await flushMicrotasksAndTurn();
+    release.resolve();
+    const [errVersion2, errCurrent2] = await Promise.all([caught(version2), caught(current2)]);
+    expect(errVersion2).toBe(authErr2);
+    expect(errCurrent2).toBe(authErr2);
+    expect(errVersion2).toBeInstanceOf(FieldEncryptionError);
+    expect(errVersion2.message).toContain('authentication failed');
+    expect(kms.unwrapCalls).toHaveLength(2);
+
+    // 3. loadCurrent starts first, getDataKey joins, unwrapKey resolves to 16 bytes.
+    entered = createDeferred();
+    release = createDeferred();
+    pauseNext = true;
+    shortKey = true;
+    const current3 = service.getCurrentDataKey('tenantA');
+    await entered.promise;
+    const version3 = service.getDataKey('tenantA', 1);
+    await flushMicrotasksAndTurn();
+    release.resolve();
+    const [errCurrent3, errVersion3] = await Promise.all([caught(current3), caught(version3)]);
+    expect(errCurrent3).toBeInstanceOf(FieldEncryptionError);
+    expect(errCurrent3.message).toContain('data key must be 32 bytes');
+    expect(errCurrent3).toBe(errVersion3);
+    expect(kms.unwrapCalls).toHaveLength(3);
+
+    // 4. Subsequent call retries KMS and succeeds.
+    const recovered = await service.getCurrentDataKey('tenantA');
+    expect(kms.unwrapCalls).toHaveLength(4);
+    expect(recovered.keyVersion).toBe(1);
+    expect(recovered.key.equals(v1)).toBe(true);
+  });
+
+  it('[159.5] calls the KMS on sequential loadCurrent when cacheTtlMs is zero', async () => {
+    const { kms, store, service } = setup({ cacheTtlMs: 0 });
+    const v1 = await seed(kms, store, 'data', 'tenantA', 1);
+
+    const first = await service.getCurrentDataKey('tenantA');
+    const second = await service.getCurrentDataKey('tenantA');
+    expect(first.keyVersion).toBe(1);
+    expect(second.keyVersion).toBe(1);
+    expect(first.key.equals(v1)).toBe(true);
+    expect(second.key.equals(v1)).toBe(true);
+    expect(kms.unwrapCalls).toHaveLength(2);
+
+    const fromGet = await service.getDataKey('tenantA', 1);
+    const third = await service.getCurrentDataKey('tenantA');
+    expect(fromGet.equals(v1)).toBe(true);
+    expect(third.keyVersion).toBe(1);
+    expect(third.key.equals(v1)).toBe(true);
+    expect(kms.unwrapCalls).toHaveLength(4);
+  });
+
+  it('[159.6] reuses a cached or in-flight version 1 key after an insert conflict', async () => {
+    const { kms, store, clock } = setup({ cacheTtlMs: 60000 });
+    const tenantAKey = randomBytes(32);
+    const tenantAWrapped = await kms.wrapKey(tenantAKey);
+    const tenantBKey = randomBytes(32);
+    const tenantBWrapped = await kms.wrapKey(tenantBKey);
+    const winnerWrapped = new Map<string, string>([
+      ['tenantA', tenantAWrapped],
+      ['tenantB', tenantBWrapped],
+    ]);
+
+    const pauseOnFindVersion = new Map<string, { entered: ReturnType<typeof createDeferred>; release: ReturnType<typeof createDeferred> }>();
+    const armedConflicts = new Set<string>(['tenantA', 'tenantB']);
+    const pendingFindVersionPause = new Set<string>();
+    const unwrapEntered = createDeferred();
+    const unwrapRelease = createDeferred();
+    let pauseUnwrapTenantB = false;
+
+    const racingStore: TenantKeyStore = {
+      findLatest: (kind, tenantId) => store.findLatest(kind, tenantId),
+      findVersion: async (kind, tenantId, keyVersion) => {
+        if (pendingFindVersionPause.has(tenantId)) {
+          pendingFindVersionPause.delete(tenantId);
+          const gate = pauseOnFindVersion.get(tenantId)!;
+          gate.entered.resolve();
+          await gate.release.promise;
+        }
+        return store.findVersion(kind, tenantId, keyVersion);
+      },
+      insert: async (kind, row) => {
+        if (armedConflicts.has(row.tenantId)) {
+          armedConflicts.delete(row.tenantId);
+          await store.insert(kind, {
+            tenantId: row.tenantId,
+            keyVersion: 1,
+            wrappedKey: winnerWrapped.get(row.tenantId)!,
+          });
+          pendingFindVersionPause.add(row.tenantId);
+        }
+        return store.insert(kind, row);
+      },
+    };
+    const controlledKms: KmsProvider = {
+      wrapKey: (dataKey) => kms.wrapKey(dataKey),
+      unwrapKey: async (wrappedKey) => {
+        if (pauseUnwrapTenantB && wrappedKey === tenantBWrapped) {
+          pauseUnwrapTenantB = false;
+          unwrapEntered.resolve();
+          await unwrapRelease.promise;
+        }
+        return kms.unwrapKey(wrappedKey);
+      },
+    };
+    const service = new TenantKeyService({ kms: controlledKms, store: racingStore, cacheTtlMs: 60000, now: clock.now });
+
+    // tenantA: cached version 1 key reused after conflict.
+    const gateA = { entered: createDeferred(), release: createDeferred() };
+    pauseOnFindVersion.set('tenantA', gateA);
+    const currentAPromise = service.getCurrentDataKey('tenantA');
+    await gateA.entered.promise;
+    const getA = await service.getDataKey('tenantA', 1);
+    gateA.release.resolve();
+    const currentA = await currentAPromise;
+    expect(currentA.keyVersion).toBe(1);
+    expect(currentA.key.equals(getA)).toBe(true);
+    expect(currentA.key.equals(tenantAKey)).toBe(true);
+    expect(kms.unwrapCalls.filter((w) => w === tenantAWrapped)).toHaveLength(1);
+
+    // tenantB: in-flight version 1 key coalesced after conflict.
+    const gateB = { entered: createDeferred(), release: createDeferred() };
+    pauseOnFindVersion.set('tenantB', gateB);
+    const currentBPromise = service.getCurrentDataKey('tenantB');
+    await gateB.entered.promise;
+    pauseUnwrapTenantB = true;
+    const getBPromise = service.getDataKey('tenantB', 1);
+    await unwrapEntered.promise;
+    gateB.release.resolve();
+    await flushMicrotasksAndTurn();
+    unwrapRelease.resolve();
+    const [currentB, getB] = await Promise.all([currentBPromise, getBPromise]);
+    expect(currentB.keyVersion).toBe(1);
+    expect(currentB.key.equals(getB)).toBe(true);
+    expect(currentB.key.equals(tenantBKey)).toBe(true);
+    expect(kms.unwrapCalls.filter((w) => w === tenantBWrapped)).toHaveLength(1);
+  });
+
+  it('[159.7] isolates cached and pending keys across tenants and key kinds', async () => {
+    const { kms, store, clock } = setup({ cacheTtlMs: 60000 });
+    const aDataV1 = await seed(kms, store, 'data', 'tenantA', 1);
+    const aDataV2 = await seed(kms, store, 'data', 'tenantA', 2);
+    const aIndexV1 = await seed(kms, store, 'index', 'tenantA', 1);
+    const bDataV1 = await seed(kms, store, 'data', 'tenantB', 1);
+    const bIndexV1 = await seed(kms, store, 'index', 'tenantB', 1);
+    const cDataV1 = await seed(kms, store, 'data', 'tenantC', 1);
+    const cDataV2 = await seed(kms, store, 'data', 'tenantC', 2);
+    const uniqueKeys = new Set([aDataV1, aDataV2, aIndexV1, bDataV1, bIndexV1, cDataV1, cDataV2].map((k) => k.toString('hex')));
+    expect(uniqueKeys.size).toBe(7);
+
+    const aDataV1Wrapped = (await store.findVersion('data', 'tenantA', 1))!.wrappedKey;
+    const aV1Entered = createDeferred();
+    const aV1Release = createDeferred();
+    let pauseAV1 = true;
+
+    const controlledKms: KmsProvider = {
+      wrapKey: (dataKey) => kms.wrapKey(dataKey),
+      unwrapKey: async (wrappedKey) => {
+        if (pauseAV1 && wrappedKey === aDataV1Wrapped) {
+          pauseAV1 = false;
+          aV1Entered.resolve();
+          await aV1Release.promise;
+        }
+        return kms.unwrapKey(wrappedKey);
+      },
+    };
+    const service = new TenantKeyService({ kms: controlledKms, store, cacheTtlMs: 60000, now: clock.now });
+
+    const aV1Promise = service.getDataKey('tenantA', 1);
+    await aV1Entered.promise;
+
+    const aCurrentData = await service.getCurrentDataKey('tenantA');
+    expect(aCurrentData.keyVersion).toBe(2);
+    expect(aCurrentData.key.equals(aDataV2)).toBe(true);
+
+    const bCurrentData = await service.getCurrentDataKey('tenantB');
+    expect(bCurrentData.key.equals(bDataV1)).toBe(true);
+
+    const aCurrentIndex = await service.getCurrentIndexKey('tenantA');
+    expect(aCurrentIndex.key.equals(aIndexV1)).toBe(true);
+
+    aV1Release.resolve();
+    const aV1 = await aV1Promise;
+    expect(aV1.equals(aDataV1)).toBe(true);
+
+    const bCurrentIndex = await service.getCurrentIndexKey('tenantB');
+    expect(bCurrentIndex.key.equals(bIndexV1)).toBe(true);
+
+    const cV1 = await service.getDataKey('tenantC', 1);
+    expect(cV1.equals(cDataV1)).toBe(true);
+    const cCurrentData = await service.getCurrentDataKey('tenantC');
+    expect(cCurrentData.keyVersion).toBe(2);
+    expect(cCurrentData.key.equals(cDataV2)).toBe(true);
+
+    expect(kms.unwrapCalls).toHaveLength(7);
+  });
+
+  it('[159.8] keeps the newer current key version when a stale loadCurrent reuses an older cached key', async () => {
+    const { kms, store, clock } = setup({ cacheTtlMs: 60000 });
+    await seed(kms, store, 'data', 'tenantA', 1);
+    await seed(kms, store, 'index', 'tenantA', 1);
+    const dataV1Wrapped = (await store.findVersion('data', 'tenantA', 1))!.wrappedKey;
+
+    let pauseNextDataRead = true;
+    const paused = createDeferred();
+    const released = createDeferred();
+
+    const controlledStore: TenantKeyStore = {
+      findLatest: async (kind, tenantId) => {
+        const row = await store.findLatest(kind, tenantId);
+        if (pauseNextDataRead && kind === 'data' && tenantId === 'tenantA') {
+          pauseNextDataRead = false;
+          paused.resolve();
+          await released.promise;
+        }
+        return row;
+      },
+      findVersion: (kind, tenantId, keyVersion) => store.findVersion(kind, tenantId, keyVersion),
+      insert: (kind, row) => store.insert(kind, row),
+      findPrevious: (kind, tenantId, beforeVersion) => store.findPrevious(kind, tenantId, beforeVersion),
+      insertPair: (pair) => store.insertPair(pair),
+    };
+    const service = new TenantKeyService({ kms, store: controlledStore, cacheTtlMs: 60000, now: clock.now });
+
+    const staleLoad = service.getCurrentDataKey('tenantA');
+    await paused.promise;
+
+    const rotated = await service.rotateTenantKey('tenantA');
+    expect(rotated).toEqual({ dataKeyVersion: 2, indexKeyVersion: 2 });
+
+    clock.t += 60000;
+    await service.getDataKey('tenantA', 1);
+
+    released.resolve();
+    expect((await staleLoad).keyVersion).toBe(1);
+    expect(kms.unwrapCalls.filter((w) => w === dataV1Wrapped)).toHaveLength(1);
+    expect((await service.getCurrentDataKey('tenantA')).keyVersion).toBe(2);
+  });
+
+  it('reads latest key versions and fresh current keys without cache or unnecessary KMS calls', async () => {
+    const { kms, store, service } = setup({ cacheTtlMs: 60000 });
+    expect(await service.getLatestDataKeyVersion('tenant-empty')).toBeUndefined();
+    expect(await service.getLatestIndexKeyVersion('tenant-empty')).toBeUndefined();
+    expect(store.list('data', 'tenant-empty')).toHaveLength(0);
+    expect(store.list('index', 'tenant-empty')).toHaveLength(0);
+    expect(kms.wrapCalls).toBe(0);
+    expect(kms.unwrapCalls).toHaveLength(0);
+
+    await service.getCurrentDataKey('tenant-a');
+    await service.getCurrentIndexKey('tenant-a');
+    const wrapCallsBefore = kms.wrapCalls;
+
+    // A separate instance rotates tenant-a while service still holds cached version 1.
+    const other = new TenantKeyService({ kms, store, cacheTtlMs: 60000 });
+    await other.rotateTenantKey('tenant-a');
+    expect((await service.getCurrentDataKey('tenant-a')).keyVersion).toBe(1);
+
+    const wrapAfterRotate = kms.wrapCalls;
+    const unwrapAfterRotate = kms.unwrapCalls.length;
+    expect(await service.getLatestDataKeyVersion('tenant-a')).toBe(2);
+    expect(await service.getLatestIndexKeyVersion('tenant-a')).toBe(2);
+    expect(kms.wrapCalls).toBe(wrapAfterRotate);
+    expect(kms.unwrapCalls).toHaveLength(unwrapAfterRotate);
+    expect(wrapAfterRotate).toBeGreaterThan(wrapCallsBefore);
+
+    // Fresh current keys bypass readCurrent and load the latest version from the store.
+    const freshData = await service.getFreshCurrentDataKey('tenant-a');
+    const freshIndex = await service.getFreshCurrentIndexKey('tenant-a');
+    expect(freshData.keyVersion).toBe(2);
+    expect(freshIndex.keyVersion).toBe(2);
+    freshData.key.fill(0);
+    freshIndex.key.fill(0);
+    // Caller buffer zeroing must not mutate cached keys.
+    expect((await service.getCurrentDataKey('tenant-a')).key.some((byte) => byte !== 0)).toBe(true);
+    expect((await service.getCurrentIndexKey('tenant-a')).key.some((byte) => byte !== 0)).toBe(true);
+
+    // When store rows disappear while cached, fresh current keys create new version 1 rows.
+    const savedRows = new InMemoryTenantKeyStore();
+    let cleared = false;
+    const deletableStore = {
+      findLatest: (kind: 'data' | 'index', tenantId: string) =>
+        cleared ? Promise.resolve(undefined) : savedRows.findLatest(kind, tenantId),
+      findVersion: (kind: 'data' | 'index', tenantId: string, keyVersion: number) =>
+        cleared ? Promise.resolve(undefined) : savedRows.findVersion(kind, tenantId, keyVersion),
+      insert: (kind: 'data' | 'index', row: { tenantId: string; keyVersion: number; wrappedKey: string }) => {
+        if (cleared) return Promise.resolve('inserted' as const);
+        return savedRows.insert(kind, row);
+      },
+    };
+    const cachedService = new TenantKeyService({ kms, store: deletableStore, cacheTtlMs: 60000 });
+    const initialData = await cachedService.getCurrentDataKey('tenant-gone');
+    const initialIndex = await cachedService.getCurrentIndexKey('tenant-gone');
+    expect(initialData.keyVersion).toBe(1);
+    expect(initialIndex.keyVersion).toBe(1);
+    cleared = true;
+    const recreatedData = await cachedService.getFreshCurrentDataKey('tenant-gone');
+    const recreatedIndex = await cachedService.getFreshCurrentIndexKey('tenant-gone');
+    expect(recreatedData.keyVersion).toBe(1);
+    expect(recreatedIndex.keyVersion).toBe(1);
+    expect(Buffer.compare(recreatedData.key, initialData.key)).not.toBe(0);
+    expect(Buffer.compare(recreatedIndex.key, initialIndex.key)).not.toBe(0);
+
+    await expectReject(service.getLatestDataKeyVersion(''), 'tenant id must be a non-empty string');
+    await expectReject(service.getLatestDataKeyVersion(42 as unknown as string), 'tenant id must be a non-empty string');
+    await expectReject(service.getLatestIndexKeyVersion(''), 'tenant id must be a non-empty string');
+    await expectReject(service.getLatestIndexKeyVersion(null as unknown as string), 'tenant id must be a non-empty string');
+    await expectReject(service.getFreshCurrentDataKey(''), 'tenant id must be a non-empty string');
+    await expectReject(service.getFreshCurrentIndexKey(''), 'tenant id must be a non-empty string');
+  });
 });
 
 describe('InMemoryTenantKeyStore', () => {

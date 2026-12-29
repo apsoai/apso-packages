@@ -12,15 +12,21 @@ import {
 
 const FORMAT = 'v1';
 const ALGORITHM = 'aes-256-gcm';
+const RESERVED_PREFIX = /^v[0-9]+:/;
 
 interface ParsedEnvelope {
   header: string;
+  keyVersion: number;
   iv: Buffer;
   ciphertext: Buffer;
   tag: Buffer;
 }
 
 type ParseResult = { ok: true; envelope: ParsedEnvelope } | { ok: false; error: string };
+
+export type EnvelopeMetadataResult =
+  | { ok: true; keyVersion: number }
+  | { ok: false; error: string; reservedPrefix: boolean };
 
 function parseEnvelope(value: unknown): ParseResult {
   if (typeof value !== 'string') return { ok: false, error: 'unknown envelope format' };
@@ -34,7 +40,10 @@ function parseEnvelope(value: unknown): ParseResult {
   const ciphertext = decodeBase64url(ciphertextText);
   const tag = decodeBase64url(tagText, TAG_LENGTH);
   if (!iv || !ciphertext || !tag) return { ok: false, error: 'malformed envelope' };
-  return { ok: true, envelope: { header: `${format}:${version}`, iv, ciphertext, tag } };
+  return {
+    ok: true,
+    envelope: { header: `${format}:${version}`, keyVersion: Number(version), iv, ciphertext, tag },
+  };
 }
 
 /**
@@ -78,4 +87,20 @@ export function isEncrypted(value: unknown): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Parses envelope metadata without decrypting. Flags strings that start with a
+ * reserved `v<digits>:` prefix so backfill rejects them instead of encrypting them.
+ */
+export function parseEnvelopeMetadata(value: unknown): EnvelopeMetadataResult {
+  const parsed = parseEnvelope(value);
+  if (parsed.ok) {
+    return { ok: true, keyVersion: parsed.envelope.keyVersion };
+  }
+  return {
+    ok: false,
+    error: parsed.error,
+    reservedPrefix: typeof value === 'string' && RESERVED_PREFIX.test(value),
+  };
 }
