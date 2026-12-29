@@ -102,3 +102,7 @@ The skill installs the pinned library and inserts this wiring referencing the ge
 - **Go:** `go/domainevents`, module `github.com/apsoai/apso-packages/go/domainevents`. GORM.
 
 Each subtree owns its own toolchain, tests, and CI workflow (`.github/workflows/{ts,python,go}.yml`).
+
+## 9. CRUD read query syntax (`@apso/crud`)
+
+`@apso/crud` `2.0.0` accepts PostgREST as its only query syntax, parsed by `@apso/postgrest-request`. Requests that send legacy nestjsx query parameters return HTTP 400 naming their PostgREST equivalent. See [`POSTGREST_SYNTAX.md`](./typescript/packages/crud/docs/POSTGREST_SYNTAX.md) and [`MIGRATION.md`](./typescript/packages/crud/docs/MIGRATION.md).
