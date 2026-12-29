@@ -1,7 +1,7 @@
 {
   "name": "@apso/postgrest-request",
   "version": "2.0.0",
-  "description": "Client-safe PostgREST URL query parser for @apso/crud (dual-dialect). Emits the same parsed-request representation as @apso/crud-request.",
+  "description": "Client-safe PostgREST URL query parser for @apso/crud. Emits the ParsedRequest representation from @apso/crud-core.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",

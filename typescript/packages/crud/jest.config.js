@@ -3,7 +3,7 @@ const path = require('path');
 // Resolve the local @apso/* packages from their source, so the tests pass
 // with or without a prior build (apsoai/apso-packages#112).
 const PKGS = path.resolve(__dirname, '..');
-const LOCAL = ['crud-core', 'crud-request', 'crud-typeorm', 'postgrest-request'];
+const LOCAL = ['crud-core', 'crud-typeorm', 'postgrest-request'];
 const moduleNameMapper = {};
 const paths = {};
 for (const name of LOCAL) {

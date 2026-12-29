@@ -643,7 +643,7 @@ describe('Crud Decorator', () => {
       expect(offenders).toEqual([]);
     });
 
-    it('[149.13] sets major release versions to 2.0.0 and keeps the crud-request directory', () => {
+    it('[149.13] sets major release versions to 2.0.0 and omits the retired crud-request directory', () => {
       // eslint-disable-next-line @typescript-eslint/no-var-requires
       const fs = require('fs');
       // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -654,7 +654,7 @@ describe('Crud Decorator', () => {
         const manifest = JSON.parse(fs.readFileSync(path.join(wsDir, 'packages', pkg, 'package.json'), 'utf8'));
         expect(manifest.version).toBe('2.0.0');
       }
-      expect(fs.existsSync(path.join(wsDir, 'packages', 'crud-request'))).toBe(true);
+      expect(fs.existsSync(path.join(wsDir, 'packages', 'crud-request'))).toBe(false);
     });
 
     it('[149.14] maps malformed PostgREST queries to 400 with aligned @apso/postgrest-request and @apso/crud-core', () => {

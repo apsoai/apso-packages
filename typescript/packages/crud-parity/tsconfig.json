@@ -18,9 +18,6 @@
       "@apso/crud-core": [
         "../crud-core/src/index.ts"
       ],
-      "@apso/crud-request": [
-        "../crud-request/src/index.ts"
-      ],
       "@apso/crud-typeorm": [
         "../crud-typeorm/src/index.ts"
       ],

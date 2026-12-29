@@ -8,7 +8,7 @@ const ROOT = path.resolve(__dirname, '..');
 const TYPESCRIPT = path.join(ROOT, 'typescript');
 const PACKAGES = path.join(TYPESCRIPT, 'packages');
 const RESULTS = path.join(ROOT, 'node_modules', '.issue-112');
-const SUITES = ['crud-request', 'crud-typeorm', 'postgrest-request', 'crud'];
+const SUITES = ['crud-typeorm', 'postgrest-request', 'crud'];
 const results = [];
 
 // Keep this command suite outside Jest to prevent recursive npm test calls.
@@ -77,7 +77,7 @@ test('[112.2] Pass npm test after a build', () => {
 });
 
 test('[112.3] Fail npm test when one spec assertion fails', () => {
-  withSpec('crud-request', "test('[112.3] temporary assertion', () => { expect(1).toBe(2); });\n", () => {
+  withSpec('postgrest-request', "test('[112.3] temporary assertion', () => { expect(1).toBe(2); });\n", () => {
     const result = run('112.3', 'npm', ['test']);
     assert.equal(result.status, 1, result.output);
     assert.match(result.output, /1 failed/);
@@ -86,7 +86,7 @@ test('[112.3] Fail npm test when one spec assertion fails', () => {
   });
 });
 
-for (const name of ['crud', 'crud-request', 'crud-typeorm', 'postgrest-request']) {
+for (const name of ['crud', 'crud-typeorm', 'postgrest-request']) {
   test(`[112.4] Fail ${name} when a spec misuses a type from @apso/crud-core`, () => {
     removeDist(`112.4-${name}`);
     const source = "import { DEFAULT_PAGE_SIZE } from '@apso/crud-core';\nconst s: string = DEFAULT_PAGE_SIZE;\n";
