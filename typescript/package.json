@@ -18,7 +18,7 @@
   "scripts": {
     "build": "npm run build -w @apso/crud-core -w @apso/postgrest-request -w @apso/crud-typeorm -w @apso/crud -w @apso/sdk -w @apso/domain-events -w @apso/field-encryption -w @apso/schema-tools -w @apso/mcp -w @apso/logging --if-present",
     "test": "npm run test --workspaces --if-present",
-    "lint": "npm run lint --workspaces --if-present",
+    "lint": "bash scripts/no-server-imports.sh --all && npm run lint --workspaces --if-present",
     "clean": "npm run clean --workspaces --if-present"
   },
   "devDependencies": {
