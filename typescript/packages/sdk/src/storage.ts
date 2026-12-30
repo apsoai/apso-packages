@@ -125,6 +125,8 @@ export class StorageBucket {
     path: string,
     { body, upload, link, binary, signal }: RequestOptions = {},
   ): Promise<T> {
+    // An aborted signal sends nothing, including the token callback.
+    if (signal?.aborted) throw new StorageError('Storage request aborted', 0);
     const source = link
       ? this.config.storage?.linkAccessToken
       : (this.config.storage?.applicationToken ?? this.config.accessToken);
@@ -150,7 +152,7 @@ export class StorageBucket {
     const timer = setTimeout(abort, this.config.timeout || 30000);
     signal?.addEventListener('abort', abort);
     try {
-      if (signal?.aborted) abort();
+      if (signal?.aborted) throw new StorageError('Storage request aborted', 0);
       const response = await fetch(this.url + path, {
         method: body === undefined ? 'GET' : 'POST',
         body,
@@ -222,15 +224,17 @@ export class StorageBucket {
     });
   }
 
-  list(options: StorageListOptions = {}) {
-    return this.request<StorageObjectPage>('/objects' + query(options));
+  list(options: StorageListOptions & { signal?: AbortSignal } = {}) {
+    return this.request<StorageObjectPage>('/objects' + query(options), {
+      signal: options.signal,
+    });
   }
 
-  private async resolve(name: string) {
+  private async resolve(name: string, signal?: AbortSignal) {
     checkName(name);
     let cursor: string | undefined;
     do {
-      const page: StorageObjectPage = await this.list({ filter: name, cursor });
+      const page: StorageObjectPage = await this.list({ filter: name, cursor, signal });
       const match = page.objects.find((item) => item.name === name);
       if (match) return match;
       cursor = page.hasMore ? (page.nextCursor ?? undefined) : undefined;
@@ -246,7 +250,7 @@ export class StorageBucket {
   }
 
   async download(name: string, options: StorageSelection & { signal?: AbortSignal } = {}) {
-    const file = await this.resolve(name);
+    const file = await this.resolve(name, options.signal);
     const version = segment(options.version ?? file.versionId);
     return this.request<ArrayBuffer>(
       '/objects/' + segment(file.id) + '/versions/' + version + '/download',
@@ -255,6 +259,9 @@ export class StorageBucket {
   }
 
   async createSignedUrl(name: string, expiresIn = 3600, options: StorageSelection = {}) {
+    // Never fall back to the application token: links need a platform user session.
+    if (!this.config.storage?.linkAccessToken)
+      throw new ApsoAuthError('A platform user session is required to issue links', 401);
     const file = await this.resolve(name);
     return this.request<StorageLink>('/objects/' + segment(file.id) + '/links', {
       link: true,

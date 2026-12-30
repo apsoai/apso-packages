@@ -183,11 +183,19 @@ async function example(baseURL: string, path: string, bucketId: string,
 ```
 
 File requests use the current application credential with the
-`ApsoApplication` scheme. Token callbacks run on every request. The link
-endpoint currently requires a separate authorized platform user session
-(`linkAccessToken`, sent as Bearer only for issuance). Omit that option
-and the link call in application-only clients. Never embed signing keys,
-provider credentials or administrator tokens.
+`ApsoApplication` scheme. Token callbacks run on every request. The server
+checks that credential against its `STORAGE_APPLICATION_AUTH` trust
+configuration, so `accessToken` must return an application JWT that the
+service trusts. A Better Auth user session is not that token. When your user
+session is a different token, pass the application JWT as
+`storage.applicationToken`.
+
+The link endpoint requires a separate authorized platform user session
+(`linkAccessToken`, sent as Bearer only for issuance). Without it,
+`createSignedUrl` throws `ApsoAuthError` with status 401 and sends no
+request; it never falls back to `accessToken`. Never embed signing keys,
+provider credentials or administrator tokens. Storage requests never send
+`x-api-key`, never send cookies and never follow redirects.
 
 In Node, pass a pre-issued application token without a user session.
 This option takes precedence over `accessToken` for storage only.
@@ -206,13 +214,15 @@ async function store(baseURL: string, path: string, bucketId: string,
 
 - Upload accepts Blob, File, ArrayBuffer or Uint8Array (including Buffer).
   Set `contentType` for raw bytes. Downloads return ArrayBuffer. Both
-  transfers accept an optional `signal`.
+  transfers accept an optional `signal`. A download's signal also covers its
+  name lookup, so an abort stops every later request.
 - Pass `{ limit, cursor, filter }` to `list` or `listVersions(name, options)`.
   Use `nextCursor` with the same filter. Name lookups require list permission.
 - Downloads and links default to the current version. Pass `{ version }`
   after the name or link lifetime to select an older version.
   Removal defaults to the resolved current version. Use
-  `remove([{ name, version: 'all' }])` for the entire history. Check
+  `remove([{ name, version: 'all' }])` for the entire history. An empty
+  list sends no request. Files are sent in batches of 16. Check
   each result's `success` and `status`. A failed batch request rejects
   the call and earlier batches may have completed.
 - Storage uses Fetch independently of client retry settings. Handle
@@ -220,4 +230,6 @@ async function store(baseURL: string, path: string, bucketId: string,
   Status zero indicates an interrupted request or invalid response.
   Check `code` and `recoveryAction` for capacity errors. To retry an
   uncertain upload explicitly, reuse its `attemptId` with identical bytes,
-  name and MIME type. Writes are never replayed automatically.
+  name and MIME type. A 409 with `STORAGE_UPLOAD_ATTEMPT_RELEASED` means that
+  attempt was released, so send a new `attemptId`. Uploads, link issuance
+  and batch removal are each sent once and never replayed automatically.
