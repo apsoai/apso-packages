@@ -1,3 +1,6 @@
+import { ApsoAuthError } from './ApsoAuthError';
+import { StorageClient, StorageConfig } from './storage';
+export { ApsoAuthError };
 import axios, { AxiosInstance } from 'axios';
 import { EntityClient, QueryBuilder } from './EntityClient';
 import { PostgrestQueryBuilder, PostgrestExecutor, PostgrestError, entityParamsToPostgrest } from './postgrest';
@@ -14,6 +17,7 @@ export interface RetryConfig {
 
 export interface ApsoClientConfig {
   baseURL: string;
+  storage?: StorageConfig;
   /** Server-side secret, sent as `x-api-key`. Never ship it to a browser. */
   apiKey?: string;
   /** The signed-in user's token, sent as `Authorization: Bearer`. A function is
@@ -44,19 +48,6 @@ export interface CacheEntry<T> {
   expiry: number;
 }
 
-/** Thrown when the service answers 401 or 403. */
-export class ApsoAuthError extends Error {
-  constructor(
-    message: string,
-    public readonly status: 401 | 403,
-    /** Matches the `x-request-id` in the service's log. */
-    public readonly requestId?: string,
-  ) {
-    super(message);
-    this.name = 'ApsoAuthError';
-  }
-}
-
 // ============================================================================
 // Default Configuration
 // ============================================================================
@@ -78,6 +69,7 @@ function newRequestId(): string {
 // ============================================================================
 
 class ApsoClient {
+  readonly storage: StorageClient;
   private baseURL: string;
   private apiKey?: string;
   private accessToken?: ApsoClientConfig['accessToken'];
@@ -90,6 +82,7 @@ class ApsoClient {
   private debug: boolean;
 
   constructor(config: ApsoClientConfig) {
+    this.storage = new StorageClient(config);
     this.baseURL = config.baseURL;
     this.apiKey = config.apiKey;
     this.accessToken = config.accessToken;
@@ -448,7 +441,7 @@ class ApsoClientFactory {
   public static getClient(config: ApsoClientConfig): ApsoClient {
     // A client that carries a user's token or custom headers is never cached,
     // so one user's client cannot be handed to another.
-    if (config.accessToken || config.headers) return new ApsoClient(config);
+    if (config.storage || config.accessToken || config.headers) return new ApsoClient(config);
     const clientKey = `${config.baseURL}-${config.apiKey ?? ''}`;
     if (!ApsoClientFactory.clients.has(clientKey)) {
       ApsoClientFactory.clients.set(clientKey, new ApsoClient(config));

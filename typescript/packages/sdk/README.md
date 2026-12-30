@@ -155,3 +155,69 @@ Filters: `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `like`, `ilike`, `is`, `in`, `no
 `filter`, `match`, `or`. Modifiers: `order`, `limit`, `range`, `single`, `maybeSingle`.
 `contains`, `containedBy`, `overlaps`, `textSearch`, and `upsert` are not in the Apso
 dialect and throw a descriptive error.
+
+## File storage
+
+Use a secure browser context or Node 22+ with native Fetch and Web Crypto.
+Supply the scoped path and bucket IDs from your service configuration.
+The path is relative to `baseURL` and typically follows
+`/workspaces/{workspace}/services/{service}/environments/{environment}/tenants/{tenant}/storage`.
+Without a mapping, `from` takes a bucket ID. The default path is `/storage`.
+
+```ts
+import { createClient } from '@apso/sdk'
+
+async function example(baseURL: string, path: string, bucketId: string,
+  accessToken: () => Promise<string>, linkAccessToken: () => Promise<string>, file: File) {
+  const apso = createClient({
+    baseURL, accessToken,
+    storage: { path, buckets: { invoices: bucketId }, linkAccessToken }
+  })
+  const bucket = apso.storage.from('invoices')
+  await bucket.upload('invoice.pdf', file)
+  await bucket.list()
+  await bucket.download('invoice.pdf')
+  await bucket.createSignedUrl('invoice.pdf', 3600)
+  await bucket.remove(['invoice.pdf'])
+}
+```
+
+File requests use the current application credential with the
+`ApsoApplication` scheme. Token callbacks run on every request. The link
+endpoint currently requires a separate authorized platform user session
+(`linkAccessToken`, sent as Bearer only for issuance). Omit that option
+and the link call in application-only clients. Never embed signing keys,
+provider credentials or administrator tokens.
+
+In Node, pass a pre-issued application token without a user session.
+This option takes precedence over `accessToken` for storage only.
+
+```ts
+import { createClient } from '@apso/sdk'
+
+async function store(baseURL: string, path: string, bucketId: string,
+  applicationToken: string, bytes: Uint8Array) {
+  const client = createClient({ baseURL, storage: { path, applicationToken } })
+  const bucket = client.storage.from(bucketId)
+  const { object } = await bucket.upload('report.bin', bytes)
+  return bucket.download(object.name, { version: object.versionId })
+}
+```
+
+- Upload accepts Blob, File, ArrayBuffer or Uint8Array (including Buffer).
+  Set `contentType` for raw bytes. Downloads return ArrayBuffer. Both
+  transfers accept an optional `signal`.
+- Pass `{ limit, cursor, filter }` to `list` or `listVersions(name, options)`.
+  Use `nextCursor` with the same filter. Name lookups require list permission.
+- Downloads and links default to the current version. Pass `{ version }`
+  after the name or link lifetime to select an older version.
+  Removal defaults to the resolved current version. Use
+  `remove([{ name, version: 'all' }])` for the entire history. Check
+  each result's `success` and `status`. A failed batch request rejects
+  the call and earlier batches may have completed.
+- Storage uses Fetch independently of client retry settings. Handle
+  `ApsoAuthError` for 401/403 and `StorageError` for other failures.
+  Status zero indicates an interrupted request or invalid response.
+  Check `code` and `recoveryAction` for capacity errors. To retry an
+  uncertain upload explicitly, reuse its `attemptId` with identical bytes,
+  name and MIME type. Writes are never replayed automatically.
