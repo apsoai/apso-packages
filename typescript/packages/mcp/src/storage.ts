@@ -28,15 +28,20 @@ export type McpStorageAccessRequest =
 
 /**
  * The decision of the access hook. The caller sees the message of a refusal,
- * with status 403. prefix limits a list to one folder and is valid for the
- * operation list only.
+ * with status 403. prefix limits a list to one folder, and prefixes limits a
+ * list to one or more folders. Both keys are valid for the operation list only.
+ * Do not return both keys in the same decision.
  *
- * Omit the key prefix to permit the complete list. The key prefix with the
- * value undefined gives status 500, so an absent claim cannot open the
- * complete list. Each other result that is not one of these types also gives
- * status 500.
+ * Omit both keys to permit the complete list. The key prefix or prefixes with
+ * the value undefined, an empty prefixes array, or an invalid entry gives
+ * status 500, so an absent claim cannot open the complete list. Return
+ * { allow: false, message } when the caller has no permitted folders. Each
+ * other result that is not one of these types also gives status 500.
  */
-export type McpStorageAccess = { allow: true; prefix?: string } | { allow: false; message: string };
+export type McpStorageAccess =
+  | { allow: true; prefix?: string; prefixes?: never }
+  | { allow: true; prefixes: string[]; prefix?: never }
+  | { allow: false; message: string };
 
 /** File storage of the service. The caller of a tool cannot change these values. */
 export interface McpStorage {
@@ -85,8 +90,8 @@ interface StorageTool extends StorageToolDefinition {
   grants: McpStorageGrant[];
   /** The operation for the access hook. A tool without it does not call the hook. */
   operation?: McpStorageOperation;
-  /** Checks the arguments and returns the storage call. folder is the folder of the access hook, for list only. */
-  prepare: (args: Args) => (bucket: ReturnType<StorageClient['from']>, folder?: string) => Promise<unknown>;
+  /** Checks the arguments and returns the storage call. permitted has the folders of the access hook, for list only. */
+  prepare: (args: Args) => (bucket: ReturnType<StorageClient['from']>, permitted?: readonly string[]) => Promise<unknown>;
 }
 
 /** An error whose status and message the caller may read. */
@@ -133,6 +138,23 @@ function folderOf(prefix: unknown): string | undefined {
     // A lone surrogate does not survive the encoding of the query.
     new URLSearchParams({ path }).get('path') === path;
   return valid ? `${path}/` : undefined;
+}
+
+/**
+ * Converts a non-empty array of prefixes into normalized folders for list_files.
+ * Returns undefined if raw is not an array, is empty, has a hole, or has an
+ * invalid entry. Removes duplicates and folders inside a broader folder.
+ */
+function foldersOf(raw: unknown): readonly string[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const folders: string[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const folder = folderOf(raw[i]);
+    if (folder === undefined) return undefined;
+    folders.push(folder);
+  }
+  const unique = [...new Set(folders)];
+  return unique.filter((folder) => !unique.some((other) => other !== folder && folder.startsWith(other)));
 }
 
 /** Largest file that upload_file and download_file accept: 1 MiB. The Go and Python services have the same limit. */
@@ -223,14 +245,25 @@ const TOOLS: StorageTool[] = [
       const requested = folderOf(args.prefix);
       check(args.prefix === undefined || requested !== undefined, 'prefix must be a folder name, for example reports/2026');
       return async (bucket, permitted) => {
-        if (requested !== undefined && permitted !== undefined && !requested.startsWith(permitted)) {
-          throw new ToolError(403, `prefix must be in the folder ${permitted}`);
+        if (requested !== undefined && permitted !== undefined && !permitted.some((prefix) => requested.startsWith(prefix))) {
+          const message =
+            permitted.length === 1
+              ? `prefix must be in the folder ${permitted[0]}`
+              : `prefix must be in one of the folders ${permitted.join(', ')}`;
+          throw new ToolError(403, message);
         }
-        const folder = requested ?? permitted;
-        if (folder === undefined) return bucket.list({ limit, cursor, filter });
-        // The platform finds the filter text at any position in the name, so the result needs an exact check.
-        const page = await bucket.list({ limit, cursor, filter: folder });
-        const objects = page.objects.filter(({ name }) => name.startsWith(folder) && name.includes(filter ?? ''));
+        if (requested === undefined && permitted === undefined) return bucket.list({ limit, cursor, filter });
+        if (requested !== undefined || permitted?.length === 1) {
+          const folder = requested ?? permitted![0];
+          // The platform finds the filter text at any position in the name, so the result needs an exact check.
+          const page = await bucket.list({ limit, cursor, filter: folder });
+          const objects = page.objects.filter(({ name }) => name.startsWith(folder) && name.includes(filter ?? ''));
+          // The platform count includes files in other folders.
+          return { objects, count: objects.length, hasMore: page.hasMore, nextCursor: page.nextCursor };
+        }
+        // The platform receives filter and can return files from other folders, so keep only permitted prefixes.
+        const page = await bucket.list({ limit, cursor, filter });
+        const objects = page.objects.filter(({ name }) => permitted!.some((prefix) => name.startsWith(prefix)));
         // The platform count includes files in other folders.
         return { objects, count: objects.length, hasMore: page.hasMore, nextCursor: page.nextCursor };
       };
@@ -358,10 +391,10 @@ function errorBody(error: unknown): { status: number; code?: string; message: st
 }
 
 /**
- * Ask the access hook for its decision on one call. Returns the folder that
- * limits a list. Each result that is not a valid decision refuses the call.
+ * Ask the access hook for its decision on one call. Returns the folders that
+ * limit a list. Each result that is not a valid decision refuses the call.
  */
-async function checkAccess(storage: McpStorage, request: McpStorageAccessRequest): Promise<string | undefined> {
+async function checkAccess(storage: McpStorage, request: McpStorageAccessRequest): Promise<readonly string[] | undefined> {
   if (storage.access === undefined) return undefined;
   let decision: unknown;
   try {
@@ -374,10 +407,19 @@ async function checkAccess(storage: McpStorage, request: McpStorageAccessRequest
     // \p{C} has the control and format characters, which are not visible.
     if (allow === false && typeof message === 'string' && /[^\s\p{C}]/u.test(message)) throw new ToolError(403, message);
     if (allow === true) {
-      // The key is the test: an absent claim gives prefix undefined, which must not open the complete list.
-      if (!('prefix' in decision)) return undefined;
-      const folder = request.operation === 'list' ? folderOf(decision.prefix) : undefined;
-      if (folder !== undefined) return folder;
+      // Check key presence so an absent claim with prefix or prefixes set to undefined cannot open the complete list.
+      const hasPrefix = 'prefix' in decision;
+      const hasPrefixes = 'prefixes' in decision;
+      if (!hasPrefix && !hasPrefixes) return undefined;
+      if (hasPrefix !== hasPrefixes && request.operation === 'list') {
+        if (hasPrefix) {
+          const folder = folderOf((decision as { prefix?: unknown }).prefix);
+          if (folder !== undefined) return [folder];
+        } else {
+          const folders = foldersOf((decision as { prefixes?: unknown }).prefixes);
+          if (folders !== undefined) return folders;
+        }
+      }
     }
   }
   throw new Error('access returned no valid decision');
@@ -408,7 +450,7 @@ export async function callStorageTool(
     const effective = storage.tenant === undefined ? (caller as McpStorageCaller) : { ...caller, tenant };
     const run = tool.prepare(args);
     const { operation } = tool;
-    const folder =
+    const permitted =
       operation && (await checkAccess(storage, operation === 'list' ? { claims, operation } : { claims, operation, name: fileName(args) }));
 
     const { workspace, service, environment } = storage;
@@ -429,7 +471,7 @@ export async function callStorageTool(
         linkAccessToken: tool === LINK_TOOL ? operatorToken : undefined,
       },
     });
-    return result(await run(client.from(storage.bucket), folder), false);
+    return result(await run(client.from(storage.bucket), permitted), false);
   } catch (error) {
     return result(errorBody(error), true);
   }

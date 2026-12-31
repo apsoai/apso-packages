@@ -1235,4 +1235,191 @@ export const limited: McpStorage = { ...storage, tenant: 'default', caller: () =
     expect(stub.requests[0].headers.authorization).toBe('ApsoApplication app-default');
     expect(links().map(({ headers }) => headers.authorization)).toEqual([`Bearer ${SESSION}`]);
   });
+
+  // Scenarios of issue 217. The access hook can return prefixes for list_files.
+  const listObject = (name: string) => ({ id: name, name, versionId: CURRENT, size: 3, mimeType: 'application/pdf' });
+  const sparsePrefixes = () => {
+    const list: unknown[] = ['user-a/'];
+    list.length = 2;
+    return list;
+  };
+
+  test('[217.1] lists files from two permitted folders and excludes a third folder', async () => {
+    seedAll('acme', ['user-a/a.pdf', 'org-1/b.pdf', 'other/c.pdf']);
+    const client = await connectUser({ access: () => ({ allow: true, prefixes: ['user-a/', 'org-1/'] }) });
+    const result = await call(client, 'list_files');
+    expect(stub.requests.map(({ url }) => url)).toEqual([`${scopePath('acme')}/objects`]);
+    expect(result.isError).toBe(false);
+    expect(names(result)).toEqual(['user-a/a.pdf', 'org-1/b.pdf']);
+    expect(result.json().count).toBe(2);
+  });
+
+  test('[217.2] applies folder rules to each prefixes entry to exclude sibling folders', async () => {
+    seedAll('acme', ['user-a/a.pdf', 'org-1/b.pdf', 'user-ab/c.pdf', 'org-10/d.pdf', 'other/user-a/e.pdf']);
+    const client = await connectUser({ access: () => ({ allow: true, prefixes: ['user-a', 'org-1'] }) });
+    const result = await call(client, 'list_files');
+    expect(stub.requests.map(({ url }) => url)).toEqual([`${scopePath('acme')}/objects`]);
+    expect(result.isError).toBe(false);
+    expect(names(result)).toEqual(['user-a/a.pdf', 'org-1/b.pdf']);
+    expect(result.json().count).toBe(2);
+  });
+
+  test('[217.3] lists one caller prefix inside one of the permitted folders', async () => {
+    seedAll('acme', ['user-a/a.pdf', 'org-1/2026/b.pdf', 'org-1/2026/c.txt', 'other/org-1/2026/d.pdf']);
+    const client = await connectUser({ access: () => ({ allow: true, prefixes: ['user-a/', 'org-1/'] }) });
+    const result = await call(client, 'list_files', { prefix: 'org-1/2026', filter: '.pdf' });
+    expect(stub.requests.map(({ url }) => url)).toEqual([`${scopePath('acme')}/objects?filter=org-1%2F2026%2F`]);
+    expect(names(result)).toEqual(['org-1/2026/b.pdf']);
+    expect(result.json().count).toBe(1);
+  });
+
+  test.each(['user-b/', 'user-ab', 'org-10/', 'other/user-a/'])(
+    '[217.4] refuses the caller prefix %s outside all permitted folders',
+    async (prefix) => {
+      const client = await connectUser({ access: () => ({ allow: true, prefixes: ['user-a/', 'org-1/'] }) });
+      expectError(await call(client, 'list_files', { prefix }), {
+        status: 403,
+        message: 'prefix must be in one of the folders user-a/, org-1/',
+      });
+      expectNoRequest();
+    },
+  );
+
+  const bothPrefixDecisions: Array<[string, object]> = [
+    ['prefix and prefixes both set', { allow: true, prefix: 'user-a/', prefixes: ['org-1/'] }],
+    ['prefix undefined and prefixes set', { allow: true, prefix: undefined, prefixes: ['org-1/'] }],
+    ['prefix set and prefixes undefined', { allow: true, prefix: 'user-a/', prefixes: undefined }],
+  ];
+  test.each(bothPrefixDecisions)('[217.5] rejects an access decision with %s', async (_, decision) => {
+    const client = await connectUser({ access: () => decision });
+    expectError(await call(client, 'list_files'), FAILURE);
+    expectNoRequest();
+  });
+
+  test('[217.6] rejects an access decision with an empty prefixes array', async () => {
+    const client = await connectUser({ access: () => ({ allow: true, prefixes: [] }) });
+    expectError(await call(client, 'list_files'), FAILURE);
+    expectNoRequest();
+  });
+
+  const invalidPrefixes: Array<[string, unknown]> = [
+    ['"user-a/"', 'user-a/'],
+    ['null', null],
+    ['["user-a/",7]', ['user-a/', 7]],
+    ['["user-a/",""]', ['user-a/', '']],
+    ['["user-a/","/"]', ['user-a/', '/']],
+    ['["user-a/","user-b/../user-c"]', ['user-a/', 'user-b/../user-c']],
+    ['["user-a/","user-b//c"]', ['user-a/', 'user-b//c']],
+    ['["user-a/",undefined]', ['user-a/', undefined]],
+    ['a sparse array of length 2', sparsePrefixes()],
+  ];
+  test.each(invalidPrefixes)('[217.7] rejects an access decision with invalid prefixes %s', async (_, prefixes) => {
+    const client = await connectUser({ access: () => ({ allow: true, prefixes }) });
+    expectError(await call(client, 'list_files'), FAILURE);
+    expectNoRequest();
+  });
+
+  test('[217.8] rejects an access decision with prefixes set to undefined', async () => {
+    const client = await connectUser({ access: () => ({ allow: true, prefixes: undefined }) });
+    expectError(await call(client, 'list_files'), FAILURE);
+    expectNoRequest();
+  });
+
+  test.each(['upload_file', 'download_file', 'delete_file'])(
+    '[217.9] rejects an access decision with prefixes for %s',
+    async (tool) => {
+      const client = await connectUser({ access: () => ({ allow: true, prefixes: ['user-a/'] }) });
+      expectError(await call(client, tool), FAILURE);
+      expectNoRequest();
+    },
+  );
+
+  test('[217.10] sends one platform list request with caller limit, cursor and filter for prefixes', async () => {
+    stub.override = () => ({
+      body: {
+        objects: [listObject('user-a/report.pdf'), listObject('org-1/report.pdf'), listObject('other/report.pdf')],
+        count: 3,
+        hasMore: true,
+        nextCursor: 'c2',
+      },
+    });
+    const client = await connectUser({ access: () => ({ allow: true, prefixes: ['user-a/', 'org-1/'] }) });
+    const result = await call(client, 'list_files', { limit: 10, cursor: 'a+b', filter: 'report' });
+    expect(stub.requests.map(({ url }) => url)).toEqual([`${scopePath('acme')}/objects?limit=10&cursor=a%2Bb&filter=report`]);
+    expect(result.isError).toBe(false);
+    expect(names(result)).toEqual(['user-a/report.pdf', 'org-1/report.pdf']);
+    expect(result.json()).toMatchObject({ count: 2, hasMore: true, nextCursor: 'c2' });
+  });
+
+  test('[217.11] keeps hasMore and nextCursor with count 0 when a page has only files outside the permitted folders', async () => {
+    stub.override = () =>
+      stub.requests.length === 1
+        ? { body: { objects: [listObject('other/c.pdf')], count: 2, hasMore: true, nextCursor: 'a+b' } }
+        : undefined;
+    const client = await connectUser({ access: () => ({ allow: true, prefixes: ['user-a/', 'org-1/'] }) });
+    const first = await call(client, 'list_files', { limit: 1 });
+    expect(first.isError).toBe(false);
+    expect(first.json()).toEqual({ objects: [], count: 0, hasMore: true, nextCursor: 'a+b' });
+    await call(client, 'list_files', { limit: 1, cursor: 'a+b' });
+    expect(stub.requests).toHaveLength(2);
+    expect(stub.requests[1].url).toBe(`${scopePath('acme')}/objects?limit=1&cursor=a%2Bb`);
+  });
+
+  test('[217.12] keeps single prefix behavior unchanged', async () => {
+    seedAll('acme', ['user-a/a.pdf', 'user-ab/c.pdf']);
+    const client = await connectUser({ access: () => ({ allow: true, prefix: 'user-a/' }) });
+    const result = await call(client, 'list_files');
+    expect(stub.requests.map(({ url }) => url)).toEqual([`${scopePath('acme')}/objects?filter=user-a%2F`]);
+    expect(names(result)).toEqual(['user-a/a.pdf']);
+    expectError(await call(client, 'list_files', { prefix: 'user-b/' }), {
+      status: 403,
+      message: 'prefix must be in the folder user-a/',
+    });
+  });
+
+  const collapsingPrefixes: Array<[string, string[]]> = [
+    ['["user-a/"]', ['user-a/']],
+    ['["user-a","user-a/"]', ['user-a', 'user-a/']],
+    ['["user-a/","user-a/2026/"]', ['user-a/', 'user-a/2026/']],
+  ];
+  test.each(collapsingPrefixes)(
+    '[217.13] deduplicates and collapses prefixes %s to one single-folder filter',
+    async (_, prefixes) => {
+      seedAll('acme', ['user-a/a.pdf', 'user-a/2026/b.pdf', 'user-ab/c.pdf']);
+      const client = await connectUser({ access: () => ({ allow: true, prefixes }) });
+      const result = await call(client, 'list_files');
+      expect(stub.requests.map(({ url }) => url)).toEqual([`${scopePath('acme')}/objects?filter=user-a%2F`]);
+      expect(names(result)).toEqual(['user-a/a.pdf', 'user-a/2026/b.pdf']);
+      expect(result.json().count).toBe(2);
+    },
+  );
+
+  test.each(['org', 'org/'])(
+    '[217.14] refuses the caller prefix %s that is a parent of permitted folders',
+    async (prefix) => {
+      const client = await connectUser({ access: () => ({ allow: true, prefixes: ['org/a/', 'org/b/'] }) });
+      expectError(await call(client, 'list_files', { prefix }), {
+        status: 403,
+        message: 'prefix must be in one of the folders org/a/, org/b/',
+      });
+      expectNoRequest();
+    },
+  );
+
+  test('[217.15] returns the refusal message when allow is false and prefixes is present', async () => {
+    const client = await connectUser({
+      access: () => ({ allow: false, message: 'Use your own folder', prefixes: ['user-a/'] }),
+    });
+    expectError(await call(client, 'list_files'), { status: 403, message: 'Use your own folder' });
+    expectNoRequest();
+  });
+
+  test('[217.16] refuses a caller prefix outside a single-entry prefixes array with the single-folder message', async () => {
+    const client = await connectUser({ access: () => ({ allow: true, prefixes: ['user-a/'] }) });
+    expectError(await call(client, 'list_files', { prefix: 'user-b/' }), {
+      status: 403,
+      message: 'prefix must be in the folder user-a/',
+    });
+    expectNoRequest();
+  });
 });
