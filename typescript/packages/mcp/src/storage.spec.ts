@@ -317,14 +317,15 @@ describe('@apso/mcp storage tools', () => {
     expectError(await call(globex, 'download_file'), { status: 404, message: 'File not found' });
   });
 
-  test.each<[string, unknown]>([
+  const invalidCallers: Array<[string, unknown]> = [
     ['undefined', undefined],
     ['tenant ""', { tenant: '', grants: GRANTS }],
     ['tenant ".."', { tenant: '..', grants: GRANTS }],
     ['no tenant field', { grants: GRANTS }],
     ['grants "all"', { tenant: 'acme', grants: 'all' }],
     ['tenant "acme/storage/../x"', { tenant: 'acme/storage/../x', grants: GRANTS }],
-  ])('[205.6] rejects a caller whose verified claims map to %s', async (_, mapped) => {
+  ];
+  test.each(invalidCallers)('[205.6] rejects a caller whose verified claims map to %s', async (_, mapped) => {
     const client = await connect(await boot({ storage: storage({ caller: () => mapped }) }));
     expectError(await call(client, 'list_files'), { status: 403, message: 'No storage access for this caller' });
     expect(stub.requests).toHaveLength(0);
@@ -369,7 +370,7 @@ describe('@apso/mcp storage tools', () => {
     expect((await call(client, 'list_files')).json().objects).toEqual([]);
   });
 
-  test.each<[string, Record<string, unknown>, string]>([
+  const invalidArguments: Array<[string, Record<string, unknown>, string]> = [
     ['upload_file', { content: 'AP+A' }, 'name'],
     ['upload_file', { name: 'a.txt', content: 'not base64!' }, 'content'],
     ['upload_file', { name: 'a.txt' }, 'content'],
@@ -384,7 +385,8 @@ describe('@apso/mcp storage tools', () => {
     ['delete_file', { name: 'a.txt', version: 'all' }, 'version'],
     // A null version is an error, so it can never delete the complete file.
     ['delete_file', { name: 'a.txt', version: null }, 'version'],
-  ])('[205.11] rejects %s with %j before a storage request', async (tool, args, field) => {
+  ];
+  test.each(invalidArguments)('[205.11] rejects %s with %j before a storage request', async (tool, args, field) => {
     const result = await call(await connect(await boot()), tool, args);
     expect(result.isError).toBe(true);
     expect(result.json()).toEqual({ status: 400, message: expect.stringMatching(new RegExp(`^${field} `)) });
@@ -421,7 +423,7 @@ describe('@apso/mcp storage tools', () => {
     expect(alone.tools.map((tool) => tool.name).sort()).toEqual(STORAGE_TOOLS);
   });
 
-  test.each<[string, () => Setup, string]>([
+  const unsafeSetups: Array<[string, () => Setup, string]> = [
     ['no McpAuth on any address', () => ({ auth: undefined }), 'MCP_AUTH or MCP_INTERNAL_AUTH'],
     ['service ".."', () => ({ storage: storage({ service: '..' }) }), 'service'],
     ['no workspace value', () => ({ storage: storage({ workspace: undefined }) }), 'workspace'],
@@ -429,7 +431,8 @@ describe('@apso/mcp storage tools', () => {
     ['baseURL "ftp://files.example"', () => ({ storage: storage({ baseURL: 'ftp://files.example' }) }), 'baseURL'],
     ['an empty bucket', () => ({ storage: storage({ bucket: '' }) }), 'bucket'],
     ['a marked route with the name upload_file', () => ({ controllers: [ClashController] }), 'already named "upload_file"'],
-  ])('[205.14] stops startup with %s', async (_, setup, text) => {
+  ];
+  test.each(unsafeSetups)('[205.14] stops startup with %s', async (_, setup, text) => {
     const { mount } = await create({ auth: good, storage: storage(), ...setup() });
     expect(mount).toThrow(text);
   });
