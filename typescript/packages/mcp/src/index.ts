@@ -5,7 +5,7 @@ import { ModulesContainer } from '@nestjs/core';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { assertStorage, callStorageTool, MCP_STORAGE, McpStorage, storageTools } from './storage';
+import { assertStorage, callStorageTool, MCP_STORAGE, McpStorage, StorageToolDefinition, storageLinkTool, storageTools } from './storage';
 
 export { MCP_STORAGE } from './storage';
 export type { McpStorage, McpStorageCaller, McpStorageGrant } from './storage';
@@ -211,6 +211,11 @@ const inline = (document: OpenApiDocument, node: any, seen: string[] = []): any 
   return Object.fromEntries(Object.entries(node).map(([key, value]) => [key, inline(document, value, seen)]));
 };
 
+const ignoredHeaders = (auth?: McpAuth): string[] => (auth?.ignoredHeaders ?? []).map((header) => header.toLowerCase());
+
+/** The token of a Bearer credential, without the scheme. Undefined for each other credential. */
+const bearerToken = (authorization?: string): string | undefined => /^Bearer +(\S+)$/i.exec(authorization ?? '')?.[1];
+
 /** Build the tool list from the routes marked with @McpTool in an OpenAPI document. */
 export function toolsFromDocument(document: OpenApiDocument): McpRouteTool[] {
   const tools: McpRouteTool[] = [];
@@ -411,6 +416,12 @@ function metadataUrl(resource: URL): string {
  * download_file, list_files and delete_file. They need a McpAuth, because the
  * tenant and grants come from the verified caller. The returned list has the
  * route tools only.
+ *
+ * The internal address also serves create_file_link. The platform authorizes
+ * each link with the Bearer credential of the MCP request, so the tool sends
+ * that credential to the platform link route and to no other route. An address
+ * that has authorization in ignoredHeaders does not serve the tool, because
+ * that address does not check the credential.
  */
 export function mountMcp(app: INestApplication, document: OpenApiDocument, options: McpOptions = {}): McpRouteTool[] {
   const tools = toolsFromDocument(document);
@@ -435,20 +446,23 @@ export function mountMcp(app: INestApplication, document: OpenApiDocument, optio
       throw new Error('MCP storage needs a verified caller: provide MCP_AUTH or MCP_INTERNAL_AUTH');
     }
     assertStorage(storage);
-    for (const { name } of storageTools) {
-      const route = tools.find((tool) => tool.name === name);
-      if (route) throw new Error(`@McpTool on ${route.method} ${route.path}: another tool is already named "${name}"`);
-    }
   }
   const internalPath = `${mcpPath}/internal`;
+  const fileTools = storage ? storageTools : [];
+  const internalTools = storage && !ignoredHeaders(internal).includes('authorization') ? [...fileTools, storageLinkTool] : fileTools;
   // One address per audience. The internal one is mounted first: Express
   // matches a mount path as a prefix, so mcpPath would answer for it. With a
   // check for the internal address and no sign-in, mcpPath is not served:
   // nothing is left open beside the checked address.
-  const endpoints: Array<{ path: string; auth?: McpAuth }> = [
-    ...(internal ? [{ path: internalPath, auth: internal }] : []),
-    ...(external || !internal ? [{ path: mcpPath, auth: external }] : []),
+  const endpoints: Array<{ path: string; auth?: McpAuth; files: StorageToolDefinition[] }> = [
+    ...(internal ? [{ path: internalPath, auth: internal, files: internalTools }] : []),
+    ...(external || !internal ? [{ path: mcpPath, auth: external, files: fileTools }] : []),
   ];
+  // Before the first app.use, so a startup error leaves no route mounted.
+  for (const { name } of endpoints.flatMap((endpoint) => endpoint.files)) {
+    const route = tools.find((tool) => tool.name === name);
+    if (route) throw new Error(`@McpTool on ${route.method} ${route.path}: another tool is already named "${name}"`);
+  }
 
   if (endpoints.some((endpoint) => endpoint.auth?.authorizationServers.length)) {
     // Tells an MCP client where to sign in. Public by design, and readable
@@ -473,10 +487,7 @@ export function mountMcp(app: INestApplication, document: OpenApiDocument, optio
     });
   }
 
-  const listed = [
-    ...tools.map(({ name, description, inputSchema, annotations }) => ({ name, description, inputSchema, annotations })),
-    ...(storage ? storageTools : []),
-  ];
+  const routeTools = tools.map(({ name, description, inputSchema, annotations }) => ({ name, description, inputSchema, annotations }));
 
   const allowedOrigins =
     options.allowedOrigins ??
@@ -506,8 +517,8 @@ export function mountMcp(app: INestApplication, document: OpenApiDocument, optio
   // tokens go in: anything else would break the header or make Node throw.
   const scopeList = (auth?: McpAuth) =>
     (auth?.scopesSupported ?? []).filter((scope) => /^[\x21\x23-\x5B\x5D-\x7E]+$/.test(scope)).join(' ');
-  const serve = (path: string, auth?: McpAuth, scopes = scopeList(auth)) => app.use(path, async (req: IncomingMessage, res: ServerResponse) => {
-    const ignored = (auth?.ignoredHeaders ?? []).map((header) => header.toLowerCase());
+  const serve = ({ path, auth, files }: (typeof endpoints)[number], scopes = scopeList(auth)) => app.use(path, async (req: IncomingMessage, res: ServerResponse) => {
+    const ignored = ignoredHeaders(auth);
     const origin = req.headers.origin;
     if (origin) {
       // The MCP transport requires 403 for an Origin that is not allowed.
@@ -558,13 +569,13 @@ export function mountMcp(app: INestApplication, document: OpenApiDocument, optio
       { name: options.name ?? document.info?.title ?? 'api', version: options.version ?? document.info?.version ?? '1.0' },
       { capabilities: { tools: {} } },
     );
-    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: listed }));
+    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...routeTools, ...files] }));
     server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
-      if (storage && storageTools.some((candidate) => candidate.name === params.name)) {
+      if (storage && files.some((candidate) => candidate.name === params.name)) {
         // No route runs, so name the tool on the MCP request itself for the audit log.
         const mcp: McpOrigin = { tool: params.name, ...(clientId ? { clientId } : {}) };
         (req as any).apso = { ...(req as any).apso, mcp };
-        return callStorageTool(storage, params.name, params.arguments ?? {}, claims);
+        return callStorageTool(storage, params.name, params.arguments ?? {}, claims, bearerToken(req.headers.authorization));
       }
       const tool = tools.find((candidate) => candidate.name === params.name);
       if (!tool) {
@@ -582,6 +593,6 @@ export function mountMcp(app: INestApplication, document: OpenApiDocument, optio
     await server.connect(transport);
     await transport.handleRequest(req, res, bufferedBody(req));
   });
-  for (const endpoint of endpoints) serve(endpoint.path, endpoint.auth);
+  for (const endpoint of endpoints) serve(endpoint);
   return tools;
 }

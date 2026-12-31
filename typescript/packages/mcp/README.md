@@ -89,7 +89,7 @@ With that in place:
 - `/.well-known/oauth-protected-resource/mcp` (and the root form) serve the metadata that names your identity provider ([RFC 9728](https://www.rfc-editor.org/rfc/rfc9728)).
 - Every request to `/mcp`, including listing tools, needs a valid token.
 
-The server never issues tokens and never forwards them anywhere else. Your identity provider signs the user in, and your own token check decides whether a token is accepted. Check the token's audience in `verify`: the MCP specification requires a server to accept only tokens issued for it.
+The server never issues tokens. It sends a caller's token to the routes of your own app, and to the platform for [`create_file_link`](#file-links-on-the-internal-address) on the internal address. It forwards no token anywhere else. Your identity provider signs the user in, and your own token check decides whether a token is accepted. Check the token's audience in `verify`: the MCP specification requires a server to accept only tokens issued for it.
 
 Set `resource` to the public URL of the endpoint. Without it the URL is built from the request's host, which is wrong behind a proxy that rewrites it.
 
@@ -117,7 +117,7 @@ import { MCP_INTERNAL_AUTH, McpAuth } from '@apso/mcp';
 - With `MCP_INTERNAL_AUTH` and no `MCP_AUTH`, only `/mcp/internal` is served and `/mcp` answers `404`.
 - With `authorizationServers` empty, a refused request gets a plain `401` and no metadata is served for the address. With an issuer listed, the `401` carries the challenge and `/.well-known/oauth-protected-resource/mcp/internal` names that issuer. The root form of the metadata always describes `/mcp`.
 - `resource` defaults to the request's host plus `/mcp/internal`.
-- `ignoredHeaders` lists request headers the address does not take a credential from. They are not passed on to the route a tool calls. Set `['x-api-key']` on the external address so a key sent next to a user's token cannot turn the call into a key caller's, and `['authorization']` on the internal one.
+- `ignoredHeaders` lists request headers the address does not take a credential from. They are not passed on to the route a tool calls. Set `['x-api-key']` on the external address so a key sent next to a user's token cannot turn the call into a key caller's, and `['authorization']` on the internal one when it takes an API key only. Without `authorization` in that list, the header also goes to each route a tool calls, so `verify` must check it. The tool [`create_file_link`](#file-links-on-the-internal-address) needs the header.
 
 ## File storage
 
@@ -153,14 +153,29 @@ import { MCP_STORAGE, McpStorage } from '@apso/mcp';
 | `download_file` | `download` | `name` |
 | `list_files` | `list` | `limit` (1 to 1000), `cursor`, `filter` (all optional) |
 | `delete_file` | `remove` | `name`, `version` (optional) |
+| `create_file_link` (internal address only) | `download` | `name`, `version` (optional), `expiresIn` (optional, 1 to 604800 seconds, default 3600) |
 
-- The storage API sees only the token of the service, so `@apso/mcp` checks the grants of the caller. `upload_file` needs `write` also, because an upload replaces a file with the same name.
+- For the first four tools, the storage API sees only the token of the service, so `@apso/mcp` checks the grants of the caller. `upload_file` needs `write` also, because an upload replaces a file with the same name.
 - The tenant comes from `caller`. The workspace, service, environment and bucket come from the settings. No tool argument can change them.
 - `delete_file` without `version` deletes the complete file with all its versions. With `version` it deletes that version only.
 - A failed call returns `isError: true` and JSON with `status`, `message` and, when the storage API gives one, `code`. An error in `caller` or `applicationToken` returns status 500 with no detail. Log the cause in your callback.
-- The storage API never receives the headers of the MCP request.
+- The storage API does not receive the headers of the MCP request, with one exception: `create_file_link` sends the Bearer credential of the request to the platform link route.
 - The tools need `MCP_AUTH` or `MCP_INTERNAL_AUTH`. The app fails at startup without one, when a setting is missing or not valid, or when a marked route has the name of a storage tool.
 - The MCP transport accepts a request body of 4 MiB, so an upload has a limit of approximately 3 MB before base64. A download is in the memory of the service as base64, so the response limit of your gateway also applies.
+
+### File links on the internal address
+
+`create_file_link` returns `{ "url", "expiresIn" }` for one version of a file. Each person who has the link can read that version until it expires. Without `version` the link is for the current version.
+
+The platform authorizes each link with the platform session of the operator. The client sends that session as `Authorization: Bearer <token>` to `/mcp/internal`, and the platform refuses an operator who has no permission to share files. The tool list does not show that permission.
+
+1. Remove `authorization` from `ignoredHeaders` of `MCP_INTERNAL_AUTH`. With it in the list, the address does not serve the tool.
+2. Check the platform session in the internal `verify`. The header also goes to each route a tool calls, so do not accept a request with an `Authorization` header that `verify` did not check.
+3. Return claims that `caller` maps to a tenant with the `download` grant.
+
+- `/mcp` never serves `create_file_link`.
+- A call without a Bearer credential returns status 401 and sends no request.
+- Do not log the link or the credential. Each one gives access without another check.
 
 ## Telling an MCP call from a REST call
 

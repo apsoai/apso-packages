@@ -175,13 +175,58 @@ const TOOLS: StorageTool[] = [
   },
 ];
 
-/** The storage tools as an MCP client lists them. */
-export const storageTools: StorageToolDefinition[] = TOOLS.map(({ name, description, inputSchema, annotations }) => ({
+// The platform link route has the same limit: 7 days.
+const MAX_LINK_SECONDS = 604800;
+
+/** The tool that needs the platform session of the operator. It is not in TOOLS, because only the internal address serves it. */
+const LINK_TOOL: StorageTool = {
+  name: 'create_file_link',
+  description:
+    'Create a temporary link to one version of a file. Each person who has the link can read that version until the link expires. ' +
+    'The platform must permit the caller to share files.',
+  // A link gives the file bytes.
+  grants: ['download'],
+  inputSchema: {
+    type: 'object',
+    properties: {
+      name: NAME,
+      version: { type: 'string', format: 'uuid', description: 'ID of the version to share. Omit it to share the current version.' },
+      expiresIn: {
+        type: 'integer',
+        minimum: 1,
+        maximum: MAX_LINK_SECONDS,
+        default: 3600,
+        description: 'Lifetime of the link in seconds. The default is 3600.',
+      },
+    },
+    required: ['name'],
+  },
+  annotations: { readOnlyHint: false, destructiveHint: false },
+  prepare: (args) => {
+    const name = fileName(args);
+    const version = optionalText(args, 'version');
+    check(version === undefined || UUID.test(version), 'version must be a UUID');
+    const expiresIn = args.expiresIn as number | undefined;
+    check(
+      expiresIn === undefined || (Number.isInteger(expiresIn) && expiresIn >= 1 && expiresIn <= MAX_LINK_SECONDS),
+      `expiresIn must be an integer from 1 to ${MAX_LINK_SECONDS}`,
+    );
+    return (bucket) => bucket.createSignedUrl(name, expiresIn, { version });
+  },
+};
+
+const definition = ({ name, description, inputSchema, annotations }: StorageTool): StorageToolDefinition => ({
   name,
   description,
   inputSchema,
   annotations,
-}));
+});
+
+/** The file tools as an MCP client lists them. Each address serves them. */
+export const storageTools: StorageToolDefinition[] = TOOLS.map(definition);
+
+/** The link tool as an MCP client lists it. Only the internal address serves it. */
+export const storageLinkTool: StorageToolDefinition = definition(LINK_TOOL);
 
 /** Stops startup when a value of the storage configuration is not safe to build a URL from. */
 export function assertStorage(storage: McpStorage): void {
@@ -215,10 +260,20 @@ function errorBody(error: unknown): { status: number; code?: string; message: st
   return { status: 500, message: 'Storage request failed' };
 }
 
-/** Run one storage tool as the verified caller. The scope never comes from the arguments. */
-export async function callStorageTool(storage: McpStorage, name: string, args: Args, claims: unknown): Promise<StorageToolResult> {
+/**
+ * Run one storage tool as the verified caller. The scope never comes from the
+ * arguments. Only the link tool uses operatorToken, the platform session of
+ * the operator. Without it, the SDK refuses the link with status 401.
+ */
+export async function callStorageTool(
+  storage: McpStorage,
+  name: string,
+  args: Args,
+  claims: unknown,
+  operatorToken?: string,
+): Promise<StorageToolResult> {
   try {
-    const tool = TOOLS.find((candidate) => candidate.name === name)!;
+    const tool = [...TOOLS, LINK_TOOL].find((candidate) => candidate.name === name)!;
     const caller = storage.caller(claims);
     const tenant = caller?.tenant;
     if (!caller || !isSegment(tenant) || !Array.isArray(caller.grants)) {
@@ -243,6 +298,7 @@ export async function callStorageTool(storage: McpStorage, name: string, args: A
           if (typeof token !== 'string' || !token) throw new Error('applicationToken returned no token');
           return token;
         },
+        linkAccessToken: tool === LINK_TOOL ? operatorToken : undefined,
       },
     });
     return result(await run(client.from(storage.bucket)), false);
