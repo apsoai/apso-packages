@@ -1,0 +1,581 @@
+import 'reflect-metadata';
+import { execFileSync } from 'child_process';
+import * as fs from 'fs';
+import { createServer, IncomingHttpHeaders, IncomingMessage, Server, ServerResponse } from 'http';
+import { AddressInfo } from 'net';
+import * as os from 'os';
+import * as path from 'path';
+import { Body, Controller, Get, INestApplication, Module, Param, Post, UnauthorizedException } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+import { ApiProperty, DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { MCP_AUTH, MCP_STORAGE, McpAuth, McpStorage, McpStorageGrant, McpTool, mountMcp } from './index';
+
+const BUCKET = '5f0c6f1e-2a4b-4c1d-9e3f-0a1b2c3d4e5f';
+const CURRENT = '2a9b8c7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d';
+const OLDER = '9c8d7e6f-5a4b-4c3d-8e2f-1a0b9c8d7e6f';
+const GRANTS: McpStorageGrant[] = ['upload', 'write', 'list', 'download', 'remove'];
+const STORAGE_TOOLS = ['delete_file', 'download_file', 'list_files', 'upload_file'];
+const scopePath = (tenant: string) => `/workspaces/1/services/2/environments/staging/tenants/${tenant}/storage/buckets/${BUCKET}`;
+
+/** Valid arguments for each storage tool. */
+const VALID: Record<string, Record<string, unknown>> = {
+  upload_file: { name: 'invoice.pdf', contentType: 'application/pdf', content: 'AP+A' },
+  download_file: { name: 'invoice.pdf' },
+  list_files: {},
+  delete_file: { name: 'invoice.pdf' },
+};
+
+interface StoredFile {
+  id: string;
+  name: string;
+  mimeType: string;
+  /** Current version first. */
+  versions: Array<{ id: string; bytes: Buffer }>;
+}
+interface Recorded {
+  method: string;
+  /** Path and query after the "/api" base path. */
+  url: string;
+  headers: IncomingHttpHeaders;
+  body: Buffer;
+}
+type Reply = { status?: number; body: unknown };
+
+/** A storage API on 127.0.0.1 that records requests and keeps the files of each tenant. */
+class StubStorage {
+  requests: Recorded[] = [];
+  files: Record<string, StoredFile[]> = {};
+  /** Answers a request in place of the stub, when it returns a reply. */
+  override?: (request: Recorded) => Reply | undefined | Promise<Reply | undefined>;
+  baseURL = '';
+  private server!: Server;
+
+  async start() {
+    this.server = createServer((req, res) => void this.handle(req, res));
+    await new Promise<void>((resolve) => this.server.listen(0, '127.0.0.1', resolve));
+    this.baseURL = `http://127.0.0.1:${(this.server.address() as AddressInfo).port}/api/`;
+  }
+  stop() {
+    this.server.closeAllConnections();
+    return new Promise((resolve) => this.server.close(resolve));
+  }
+  reset() {
+    this.requests = [];
+    this.files = {};
+    this.override = undefined;
+  }
+  seed(tenant: string, name: string, versions = [CURRENT]) {
+    const file = { id: 'object-1', name, mimeType: 'application/pdf', versions: versions.map((id) => ({ id, bytes: Buffer.from([0, 255, 128]) })) };
+    (this.files[tenant] ??= []).push(file);
+    return file;
+  }
+
+  private async handle(req: IncomingMessage, res: ServerResponse) {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const send = (status: number, body: unknown) => {
+      res.writeHead(status, { 'content-type': Buffer.isBuffer(body) ? 'application/octet-stream' : 'application/json' });
+      res.end(Buffer.isBuffer(body) ? body : JSON.stringify(body));
+    };
+    if (!req.url?.startsWith('/api/')) return send(404, { message: 'Outside the base path' });
+    const request = { method: req.method!, url: req.url.slice(4), headers: req.headers, body: Buffer.concat(chunks) };
+    this.requests.push(request);
+    const reply = await this.override?.(request);
+    if (reply) return send(reply.status ?? 200, reply.body);
+
+    const url = new URL(request.url, 'http://stub');
+    const [, tenant, route] = /\/tenants\/([^/]+)\/storage\/buckets\/[^/]+(\/.*)$/.exec(url.pathname) ?? [];
+    const files = (this.files[tenant] ??= []);
+    if (route === '/objects' && request.method === 'POST') {
+      const name = url.searchParams.get('name')!;
+      const version = { id: CURRENT, bytes: request.body };
+      const file = { id: 'object-1', name, mimeType: String(req.headers['x-file-content-type']), versions: [version] };
+      files.push(file);
+      return send(201, { object: { id: file.id, name, versionId: version.id, size: version.bytes.length, mimeType: file.mimeType } });
+    }
+    if (route === '/objects') {
+      const objects = files
+        .filter((file) => file.name.includes(url.searchParams.get('filter') ?? ''))
+        .map((file) => ({ id: file.id, name: file.name, versionId: file.versions[0].id, size: file.versions[0].bytes.length, mimeType: file.mimeType }));
+      return send(200, { objects, count: objects.length, hasMore: false, nextCursor: null });
+    }
+    if (route === '/batch') {
+      const results = JSON.parse(request.body.toString()).entries.map((entry: any, index: number) => {
+        const file = files.find((candidate) => candidate.id === entry.objectId)!;
+        file.versions = entry.version === 'all' ? [] : file.versions.filter((version) => version.id !== entry.version);
+        if (file.versions.length === 0) files.splice(files.indexOf(file), 1);
+        const removed = entry.version === 'all' ? { version: 'all' } : { versionId: entry.version };
+        return { index, operation: 'remove', status: 200, success: true, objectId: entry.objectId, ...removed };
+      });
+      return send(200, { results });
+    }
+    const [, id, versionId] = /^\/objects\/([^/]+)\/versions\/([^/]+)\/download$/.exec(route ?? '') ?? [];
+    const version = files.find((file) => file.id === id)?.versions.find((candidate) => candidate.id === versionId);
+    return version ? send(200, version.bytes) : send(404, { message: 'Not found' });
+  }
+}
+
+class PublishDto {
+  @ApiProperty()
+  title!: string;
+}
+
+@Controller('notes')
+class NotesController {
+  @Get()
+  @McpTool({ name: 'list_notes' })
+  list() {
+    return [];
+  }
+
+  @Post(':id/publish')
+  @McpTool({ name: 'publish_note' })
+  publish(@Param('id') id: string, @Body() dto: PublishDto) {
+    return { id, title: dto.title };
+  }
+}
+
+@Controller('clash')
+class ClashController {
+  @Get()
+  @McpTool({ name: 'upload_file' })
+  clash() {
+    return null;
+  }
+}
+
+describe('@apso/mcp storage tools', () => {
+  const stub = new StubStorage();
+  const apps: INestApplication[] = [];
+  const applicationToken = jest.fn();
+
+  beforeAll(() => stub.start());
+  afterAll(() => stub.stop());
+  beforeEach(() => {
+    stub.reset();
+    applicationToken.mockReset().mockImplementation(async (caller: { tenant: string }) => `app-${caller.tenant}`);
+  });
+  afterEach(async () => {
+    for (const app of apps.splice(0)) await app.close();
+  });
+
+  const authFor = (claims: Record<string, unknown>): McpAuth => ({
+    authorizationServers: ['https://login.example.com/'],
+    verify: async (req) => {
+      const verified = claims[req.headers.authorization ?? ''];
+      if (!verified) throw new UnauthorizedException();
+      return verified;
+    },
+  });
+  const good = authFor({ 'Bearer good': { tenant: 'acme', grants: GRANTS } });
+  const storage = (changes: object = {}): McpStorage => ({
+    baseURL: stub.baseURL,
+    workspace: '1',
+    service: '2',
+    environment: 'staging',
+    bucket: BUCKET,
+    caller: (claims) => claims as any,
+    applicationToken,
+    ...changes,
+  });
+
+  interface Setup {
+    controllers?: any[];
+    providers?: any[];
+    auth?: McpAuth;
+    storage?: McpStorage;
+    before?: (req: any, res: any, next: () => void) => void;
+  }
+  const create = async ({ controllers = [], providers = [], before, ...options }: Setup) => {
+    @Module({ controllers, providers })
+    class StorageModule {}
+    const app = await NestFactory.create(StorageModule, { logger: false });
+    apps.push(app);
+    if (before) app.use(before);
+    return { app, mount: () => mountMcp(app, SwaggerModule.createDocument(app, new DocumentBuilder().setTitle('files').build()), options) };
+  };
+  const boot = async (setup: Setup = {}) => {
+    const { app, mount } = await create({ auth: good, storage: storage(), ...setup });
+    mount();
+    // The IPv4 address only: a port that is free on "::" can belong to another process on 127.0.0.1.
+    await app.listen(0, '127.0.0.1');
+    return `http://127.0.0.1:${(app.getHttpServer().address() as AddressInfo).port}/mcp`;
+  };
+  const connect = async (url: string, headers: Record<string, string> = { authorization: 'Bearer good' }) => {
+    const client = new Client({ name: 'test', version: '1' });
+    await client.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers } }));
+    return client;
+  };
+  const call = async (client: Client, name: string, args: Record<string, unknown> = VALID[name]) => {
+    const result: any = await client.callTool({ name, arguments: args });
+    expect(result.content).toHaveLength(1);
+    return { isError: Boolean(result.isError), text: result.content[0].text as string, json: () => JSON.parse(result.content[0].text) };
+  };
+  const expectError = (result: Awaited<ReturnType<typeof call>>, body: object) => {
+    expect(result.json()).toEqual(body);
+    expect(result.isError).toBe(true);
+  };
+  const batches = () => stub.requests.filter((request) => request.url.endsWith('/batch')).map((request) => JSON.parse(request.body.toString()));
+
+  test('[205.1] uploads a file and downloads identical bytes through the storage tools', async () => {
+    const client = await connect(await boot());
+    const uploaded = await call(client, 'upload_file');
+    expect(stub.requests).toHaveLength(1);
+    const [request] = stub.requests;
+    expect(request.method).toBe('POST');
+    expect(request.url).toBe(`${scopePath('acme')}/objects?name=invoice.pdf`);
+    expect(request.headers.authorization).toBe('ApsoApplication app-acme');
+    expect(request.headers['x-file-content-type']).toBe('application/pdf');
+    expect(request.headers['x-file-size']).toBe('3');
+    expect([...request.body]).toEqual([0, 255, 128]);
+    expect(uploaded.isError).toBe(false);
+    expect(uploaded.json()).toMatchObject({ id: 'object-1', name: 'invoice.pdf', versionId: CURRENT });
+
+    const downloaded = await call(client, 'download_file');
+    expect(downloaded.isError).toBe(false);
+    expect(downloaded.json()).toEqual({ name: 'invoice.pdf', size: 3, content: 'AP+A' });
+  });
+
+  test('[205.2] lists the files in the provisioned bucket page by page', async () => {
+    const object = (id: string) => ({ id, name: `inv-${id}.pdf`, versionId: CURRENT, size: 3, mimeType: 'application/pdf' });
+    const pages = [
+      { objects: [object('1')], count: 1, hasMore: true, nextCursor: 'a+b' },
+      { objects: [object('2')], count: 1, hasMore: false, nextCursor: null },
+    ];
+    stub.override = () => ({ body: pages[stub.requests.length - 1] });
+    const client = await connect(await boot());
+    const first = await call(client, 'list_files', { limit: 1, filter: 'inv' });
+    const second = await call(client, 'list_files', { limit: 1, filter: 'inv', cursor: 'a+b' });
+    expect(stub.requests.map((request) => request.url)).toEqual([
+      `${scopePath('acme')}/objects?limit=1&filter=inv`,
+      `${scopePath('acme')}/objects?limit=1&cursor=a%2Bb&filter=inv`,
+    ]);
+    expect([first.json(), second.json()]).toEqual(pages);
+    expect([first.isError, second.isError]).toEqual([false, false]);
+  });
+
+  test.each([
+    ['upload_file', 'upload'],
+    ['upload_file', 'write'],
+    ['download_file', 'download'],
+    ['list_files', 'list'],
+    ['delete_file', 'remove'],
+  ])('[205.3] rejects %s for a caller without the grant %s', async (tool, grant) => {
+    stub.seed('acme', 'invoice.pdf');
+    const auth = authFor({ 'Bearer good': { tenant: 'acme', grants: GRANTS.filter((candidate) => candidate !== grant) } });
+    const result = await call(await connect(await boot({ auth })), tool);
+    expectError(result, { status: 403, message: `Missing storage grant: ${grant}` });
+    expect(stub.requests).toHaveLength(0);
+    expect(applicationToken).not.toHaveBeenCalled();
+  });
+
+  test('[205.4] ignores tenant, workspace, service, environment and bucket values in tool arguments', async () => {
+    const client = await connect(await boot());
+    const scope = { tenant: 'globex', workspace: '9', service: '9', environment: 'production', bucket: 'other' };
+    for (const tool of ['upload_file', 'download_file', 'list_files', 'delete_file']) {
+      const before = stub.requests.length;
+      expect((await call(client, tool, { ...VALID[tool], ...scope })).isError).toBe(false);
+      expect(stub.requests.length).toBeGreaterThan(before);
+    }
+    for (const request of stub.requests) expect(request.url.startsWith(`${scopePath('acme')}/`)).toBe(true);
+
+    const { tools } = await client.listTools();
+    expect(tools).toHaveLength(4);
+    for (const tool of tools) {
+      for (const field of Object.keys(scope)) expect(tool.inputSchema.properties).not.toHaveProperty(field);
+    }
+  });
+
+  test('[205.5] keeps each request in the tenant of its verified caller', async () => {
+    stub.seed('acme', 'invoice.pdf');
+    const url = await boot({
+      auth: authFor({ 'Bearer good': { tenant: 'acme', grants: GRANTS }, 'Bearer other': { tenant: 'globex', grants: GRANTS } }),
+    });
+    const acme = await connect(url);
+    const globex = await connect(url, { authorization: 'Bearer other' });
+
+    // Holds the first request until the second one arrives, so the calls overlap.
+    let release!: () => void;
+    const both = new Promise<void>((resolve) => (release = resolve));
+    stub.override = async () => {
+      if (stub.requests.length === 2) release();
+      await both;
+      return undefined;
+    };
+    const [acmeList, globexList] = await Promise.all([call(acme, 'list_files'), call(globex, 'list_files')]);
+    stub.override = undefined;
+    const seen = Object.fromEntries(stub.requests.map((request) => [request.url, request.headers.authorization]));
+    expect(seen).toEqual({
+      [`${scopePath('acme')}/objects`]: 'ApsoApplication app-acme',
+      [`${scopePath('globex')}/objects`]: 'ApsoApplication app-globex',
+    });
+    expect(acmeList.json().objects.map((object: any) => object.name)).toEqual(['invoice.pdf']);
+    expect(globexList.json().objects).toEqual([]);
+
+    expectError(await call(globex, 'download_file'), { status: 404, message: 'File not found' });
+  });
+
+  const invalidCallers: Array<[string, unknown]> = [
+    ['undefined', undefined],
+    ['tenant ""', { tenant: '', grants: GRANTS }],
+    ['tenant ".."', { tenant: '..', grants: GRANTS }],
+    ['no tenant field', { grants: GRANTS }],
+    ['grants "all"', { tenant: 'acme', grants: 'all' }],
+    ['tenant "acme/storage/../x"', { tenant: 'acme/storage/../x', grants: GRANTS }],
+  ];
+  test.each(invalidCallers)('[205.6] rejects a caller whose verified claims map to %s', async (_, mapped) => {
+    const client = await connect(await boot({ storage: storage({ caller: () => mapped }) }));
+    expectError(await call(client, 'list_files'), { status: 403, message: 'No storage access for this caller' });
+    expect(stub.requests).toHaveLength(0);
+  });
+
+  test('[205.7] returns the status, code and message of a StorageError in the tool result', async () => {
+    const refusal = { code: 'STORAGE_CAPACITY_EXCEEDED', message: 'Storage capacity exceeded' };
+    stub.override = () => ({ status: 409, body: refusal });
+    const client = await connect(await boot());
+    expectError(await call(client, 'upload_file', { name: 'invoice.pdf', content: 'AP+A' }), { status: 409, ...refusal });
+    expect(stub.requests).toHaveLength(1);
+  });
+
+  test('[205.8] returns a storage refusal as a tool error', async () => {
+    const client = await connect(await boot());
+    stub.override = () => ({ status: 403, body: { message: 'Storage operation denied' } });
+    expectError(await call(client, 'list_files'), { status: 403, message: 'Storage operation denied' });
+
+    stub.seed('acme', 'invoice.pdf');
+    stub.override = ({ url }) =>
+      url.endsWith('/batch')
+        ? { body: { results: [{ index: 0, operation: 'remove', success: false, status: 409, error: 'Storage conflict' }] } }
+        : undefined;
+    expectError(await call(client, 'delete_file'), { status: 409, message: 'Storage conflict' });
+  });
+
+  test('[205.9] deletes only the selected file version', async () => {
+    const file = stub.seed('acme', 'invoice.pdf', [CURRENT, OLDER]);
+    const client = await connect(await boot());
+    const result = await call(client, 'delete_file', { name: 'invoice.pdf', version: OLDER });
+    expect(result.isError).toBe(false);
+    expect(result.json()).toMatchObject({ success: true, versionId: OLDER });
+    expect(batches()).toEqual([{ entries: [{ operation: 'remove', objectId: file.id, version: OLDER }] }]);
+    expect(stub.files.acme[0].versions.map((version) => version.id)).toEqual([CURRENT]);
+  });
+
+  test('[205.10] deletes the complete file when the caller gives no version', async () => {
+    const file = stub.seed('acme', 'invoice.pdf', [CURRENT, OLDER]);
+    const client = await connect(await boot());
+    expect((await call(client, 'delete_file')).isError).toBe(false);
+    expect(batches()).toEqual([{ entries: [{ operation: 'remove', objectId: file.id, version: 'all' }] }]);
+    expect((await call(client, 'list_files')).json().objects).toEqual([]);
+  });
+
+  const invalidArguments: Array<[string, Record<string, unknown>, string]> = [
+    ['upload_file', { content: 'AP+A' }, 'name'],
+    ['upload_file', { name: 'a.txt', content: 'not base64!' }, 'content'],
+    ['upload_file', { name: 'a.txt' }, 'content'],
+    ['upload_file', { name: 'a.txt', content: 'AP+A', contentType: 'a\r\nb' }, 'contentType'],
+    ['download_file', { name: 7 }, 'name'],
+    ['download_file', { name: '' }, 'name'],
+    ['list_files', { limit: 0 }, 'limit'],
+    ['list_files', { limit: 1.5 }, 'limit'],
+    ['list_files', { limit: 1001 }, 'limit'],
+    ['list_files', { cursor: 7 }, 'cursor'],
+    ['delete_file', { name: 'a.txt', version: '' }, 'version'],
+    ['delete_file', { name: 'a.txt', version: 'all' }, 'version'],
+    // A null version is an error, so it can never delete the complete file.
+    ['delete_file', { name: 'a.txt', version: null }, 'version'],
+  ];
+  test.each(invalidArguments)('[205.11] rejects %s with %j before a storage request', async (tool, args, field) => {
+    const result = await call(await connect(await boot()), tool, args);
+    expect(result.isError).toBe(true);
+    expect(result.json()).toEqual({ status: 400, message: expect.stringMatching(new RegExp(`^${field} `)) });
+    expect(stub.requests).toHaveLength(0);
+  });
+
+  test('[205.12] registers no storage tool when the storage configuration is absent', async () => {
+    const absent = { storage: undefined, providers: [{ provide: MCP_STORAGE, useFactory: () => undefined }] };
+    const client = await connect(await boot({ ...absent, controllers: [NotesController] }));
+    expect((await client.listTools()).tools.map((tool) => tool.name).sort()).toEqual(['list_notes', 'publish_note']);
+    const result = await call(client, 'upload_file');
+    expect(result).toMatchObject({ isError: true, text: 'Unknown tool upload_file' });
+
+    const response = await fetch(await boot(absent), { method: 'POST' });
+    expect(response.status).toBe(404);
+  });
+
+  test('[205.13] serves the storage tools next to the route tools and in an app with no marked route', async () => {
+    const provided = {
+      auth: undefined,
+      storage: undefined,
+      providers: [
+        { provide: MCP_AUTH, useValue: good },
+        { provide: MCP_STORAGE, useFactory: () => storage() },
+      ],
+    };
+    const { tools } = await (await connect(await boot({ ...provided, controllers: [NotesController] }))).listTools();
+    expect(tools.map((tool) => tool.name).sort()).toEqual([...STORAGE_TOOLS, 'list_notes', 'publish_note'].sort());
+    const hints = (name: string) => tools.find((tool) => tool.name === name)!.annotations;
+    for (const name of ['list_files', 'download_file']) expect(hints(name)).toMatchObject({ readOnlyHint: true, destructiveHint: false });
+    for (const name of ['upload_file', 'delete_file']) expect(hints(name)).toMatchObject({ readOnlyHint: false, destructiveHint: true });
+
+    const alone = await (await connect(await boot(provided))).listTools();
+    expect(alone.tools.map((tool) => tool.name).sort()).toEqual(STORAGE_TOOLS);
+  });
+
+  const unsafeSetups: Array<[string, () => Setup, string]> = [
+    ['no McpAuth on any address', () => ({ auth: undefined }), 'MCP_AUTH or MCP_INTERNAL_AUTH'],
+    ['service ".."', () => ({ storage: storage({ service: '..' }) }), 'service'],
+    ['no workspace value', () => ({ storage: storage({ workspace: undefined }) }), 'workspace'],
+    ['baseURL "not a url"', () => ({ storage: storage({ baseURL: 'not a url' }) }), 'baseURL'],
+    ['baseURL "ftp://files.example"', () => ({ storage: storage({ baseURL: 'ftp://files.example' }) }), 'baseURL'],
+    ['an empty bucket', () => ({ storage: storage({ bucket: '' }) }), 'bucket'],
+    ['a marked route with the name upload_file', () => ({ controllers: [ClashController] }), 'already named "upload_file"'],
+  ];
+  test.each(unsafeSetups)('[205.14] stops startup with %s', async (_, setup, text) => {
+    const { mount } = await create({ auth: good, storage: storage(), ...setup() });
+    expect(mount).toThrow(text);
+  });
+
+  test('[205.15] hides an unexpected callback error from the caller', async () => {
+    const failure = { status: 500, message: 'Storage request failed' };
+    const secret = () => {
+      throw new Error('key secret-pem is invalid');
+    };
+    applicationToken.mockImplementation(secret);
+    const client = await connect(await boot());
+    const result = await call(client, 'list_files');
+    expectError(result, failure);
+    expect(result.text).not.toContain('secret-pem');
+
+    const mapped = await call(await connect(await boot({ storage: storage({ caller: secret }) })), 'list_files');
+    expectError(mapped, failure);
+    expect(mapped.text).not.toContain('secret-pem');
+
+    // A token that is not text is a fault of the service, not a missing sign-in.
+    applicationToken.mockReset().mockResolvedValue(undefined);
+    expectError(await call(client, 'list_files'), failure);
+    expect(stub.requests).toHaveLength(0);
+
+    applicationToken.mockReset().mockResolvedValue('app-acme');
+    stub.seed('acme', 'invoice.pdf');
+    stub.override = ({ url }) => (url.endsWith('/batch') ? { body: { results: [] } } : undefined);
+    expectError(await call(client, 'delete_file'), failure);
+    expect(batches()).toHaveLength(1);
+  });
+
+  test('[205.16] exports the storage types from the package entry point', () => {
+    const pkgDir = path.resolve(__dirname, '..');
+    const packages = path.resolve(pkgDir, '..');
+    const modules = path.resolve(packages, '..', 'node_modules');
+    const tsc = (project: string) => {
+      try {
+        execFileSync(process.execPath, [path.join(modules, 'typescript', 'bin', 'tsc'), '-p', project], { stdio: 'pipe' });
+      } catch (error: any) {
+        throw new Error(String(error.stdout));
+      }
+    };
+    const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'apso-mcp-storage-dts-')));
+    try {
+      // Declarations from the current source. No package needs a build first.
+      const build = path.join(tmp, 'tsconfig.build.json');
+      fs.writeFileSync(
+        build,
+        JSON.stringify({
+          extends: path.join(pkgDir, 'tsconfig.json'),
+          compilerOptions: {
+            rootDir: packages,
+            outDir: path.join(tmp, 'out'),
+            tsBuildInfoFile: null,
+            declarationMap: false,
+            sourceMap: false,
+            emitDeclarationOnly: true,
+            lib: ['ES2021', 'DOM'], // for the SDK source only
+            typeRoots: [path.join(modules, '@types')],
+            types: ['node', path.join(modules, 'reflect-metadata')],
+            paths: { '@apso/sdk': [path.join(packages, 'sdk', 'src', 'index.ts')] },
+          },
+          include: [],
+          files: [path.join(pkgDir, 'src', 'index.ts')],
+        }),
+      );
+      tsc(build);
+
+      // The consumer has every workspace module except @nestjs/swagger and @apso/*.
+      const consumerModules = path.join(tmp, 'node_modules');
+      fs.mkdirSync(path.join(consumerModules, '@nestjs'), { recursive: true });
+      for (const entry of fs.readdirSync(modules)) {
+        if (entry !== '@apso' && entry !== '@nestjs') fs.symlinkSync(path.join(modules, entry), path.join(consumerModules, entry));
+      }
+      for (const entry of fs.readdirSync(path.join(modules, '@nestjs'))) {
+        if (entry !== 'swagger') fs.symlinkSync(path.join(modules, '@nestjs', entry), path.join(consumerModules, '@nestjs', entry));
+      }
+      const installed = path.join(consumerModules, '@apso', 'mcp');
+      fs.cpSync(path.join(tmp, 'out', 'mcp', 'src'), path.join(installed, 'dist'), { recursive: true });
+      fs.copyFileSync(path.join(pkgDir, 'package.json'), path.join(installed, 'package.json'));
+
+      fs.writeFileSync(
+        path.join(tmp, 'consumer.ts'),
+        `import { MCP_STORAGE, McpOptions, McpStorage, McpStorageCaller, McpStorageGrant } from '@apso/mcp';
+const grants: McpStorageGrant[] = ['upload', 'write', 'list', 'download', 'remove'];
+const caller: McpStorageCaller = { tenant: 'acme', grants };
+const storage: McpStorage = {
+  baseURL: 'https://api.example.com', workspace: '1', service: '2', environment: 'staging', bucket: 'files',
+  caller: () => caller,
+  applicationToken: async ({ tenant }) => tenant,
+};
+export const options: McpOptions = { storage };
+export const provider = { provide: MCP_STORAGE, useValue: storage };
+`,
+      );
+      const consumer = path.join(tmp, 'tsconfig.json');
+      fs.writeFileSync(
+        consumer,
+        JSON.stringify({
+          compilerOptions: {
+            target: 'ES2020',
+            lib: ['ES2020'],
+            module: 'commonjs',
+            moduleResolution: 'node',
+            strict: true,
+            skipLibCheck: false,
+            noEmit: true,
+            types: ['node'],
+          },
+          files: ['consumer.ts'],
+        }),
+      );
+      tsc(consumer);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 60000);
+
+  test('[205.17] sends no credential of the MCP request to the storage API', async () => {
+    const headers = { authorization: 'Bearer good', cookie: 'session=abc', 'x-api-key': 'sk_test' };
+    const client = await connect(await boot(), headers);
+    for (const tool of ['upload_file', 'download_file', 'list_files', 'delete_file']) expect((await call(client, tool)).isError).toBe(false);
+    expect(stub.requests.length).toBeGreaterThanOrEqual(4);
+    for (const request of stub.requests) {
+      expect(request.headers).not.toHaveProperty('cookie');
+      expect(request.headers).not.toHaveProperty('x-api-key');
+      expect(request.headers.authorization).toBe('ApsoApplication app-acme');
+    }
+  });
+
+  test('[205.18] names the storage tool on the MCP request for the audit log', async () => {
+    stub.seed('acme', 'invoice.pdf');
+    const seen: any[] = [];
+    const url = await boot({
+      auth: authFor({ 'Bearer good': { tenant: 'acme', grants: GRANTS, clientId: 'claude-web' } }),
+      before: (req, res, next) => {
+        req.apso = { caller: { type: 'user' } };
+        res.on('finish', () => seen.push(req.apso));
+        next();
+      },
+    });
+    const client = await connect(url);
+    await call(client, 'delete_file');
+    expect(seen.filter((apso) => apso.mcp)).toEqual([{ caller: { type: 'user' }, mcp: { tool: 'delete_file', clientId: 'claude-web' } }]);
+  });
+});

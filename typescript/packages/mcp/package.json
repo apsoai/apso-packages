@@ -28,6 +28,7 @@
     "directory": "typescript/packages/mcp"
   },
   "dependencies": {
+    "@apso/sdk": "^2.0.0",
     "@modelcontextprotocol/sdk": "^1.32.2"
   },
   "peerDependencies": {
