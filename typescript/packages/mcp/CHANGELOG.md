@@ -1,5 +1,6 @@
 ## Unreleased
 
+- Extended `McpStorageAccess` so the access hook can return `prefixes: string[]` to limit `list_files` to one or more folders. When two or more folders remain and the caller sends no `prefix`, `list_files` applies the caller `filter` locally and does not send it to the platform. Returns status `500` when both `prefix` and `prefixes` exist, when `prefixes` is empty, `undefined`, or contains an invalid entry, or when `prefixes` is returned for a non-list operation. Single-prefix behavior is unchanged.
 - Added the optional access hook `access` to `McpStorage`. It gets the claims, the operation and the file name of each file tool call, and can refuse the call or limit `list_files` to one folder. `create_file_link` does not call it.
 - Added the optional `tenant` to `McpStorage`: one storage tenant for all callers. `caller` can then return no tenant.
 - Added the optional argument `prefix` to `list_files`. It limits the list to one folder.
