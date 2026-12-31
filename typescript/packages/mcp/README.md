@@ -150,17 +150,49 @@ import { MCP_STORAGE, McpStorage } from '@apso/mcp';
 |---|---|---|
 | `upload_file` | `upload` and `write` | `name`, `content` (base64), `contentType` (optional) |
 | `download_file` | `download` | `name` |
-| `list_files` | `list` | `limit` (1 to 1000), `cursor`, `filter` (all optional) |
+| `list_files` | `list` | `limit` (1 to 1000), `cursor`, `filter`, `prefix` (all optional) |
 | `delete_file` | `remove` | `name`, `version` (optional) |
 | [`create_file_link`](#file-links) (`/mcp` only) | `download` | `name`, `version` (optional), `expiresIn` (optional, 1 to 604800 seconds, default 3600) |
 
 - For the first four tools, the storage API sees only the token of the service, so `@apso/mcp` checks the grants of the caller. `upload_file` needs `write` also, because an upload replaces a file with the same name.
-- The tenant comes from `caller`. The workspace, service, environment and bucket come from the settings. No tool argument can change them.
+- The tenant comes from `caller`, or from the optional setting [`tenant`](#one-fixed-tenant). The workspace, service, environment and bucket come from the settings. No tool argument can change them.
+- `filter` finds text at any position in the file name. `prefix` limits the list to one folder and its subfolders: `user-a` and `user-a/` give the files in `user-a/`, and not those in `user-ab/`. A `prefix` that is not a folder name returns status 400.
+- With a folder, from `prefix` or from the [access hook](#access-hook), `count` is the number of files in the result. A page can have fewer files than `limit`, or none, when `hasMore` is `true`. Send the same `prefix` and `filter` with `nextCursor` as `cursor` for the next page.
 - `delete_file` without `version` deletes the complete file with all its versions. With `version` it deletes that version only.
-- A failed call returns `isError: true` and JSON with `status`, `message` and, when the storage API gives one, `code`. An error in `caller` or `applicationToken` returns status 500 with no detail. Log the cause in your callback.
+- A failed call returns `isError: true` and JSON with `status`, `message` and, when the storage API gives one, `code`. An error in `caller`, `applicationToken` or `access` returns status 500 with no detail. Log the cause in your callback.
 - The storage API does not receive the headers of the MCP request, with one exception: `create_file_link` sends the value of `X-Apso-Operator-Token` to the platform link route as a Bearer credential.
 - The tools need `MCP_AUTH` or `MCP_INTERNAL_AUTH`. The app fails at startup without one, when a setting is missing or not valid, or when a marked route has the name of a storage tool.
 - `upload_file` and `download_file` have a limit of 1 MiB (1048576 bytes) for each file. A larger file returns status 413. `download_file` reads the full file into memory before it applies the limit, so the limit does not control the memory for that read.
+
+### One fixed tenant
+
+Set `tenant` when the service keeps all its files in one storage tenant, for example `tenant: 'default'`. Each storage path then uses that tenant, also for `create_file_link`. `applicationToken` gets it as `caller.tenant`, and `caller` can return the grants only.
+
+**Warning:** with a fixed tenant and no access hook, all callers with the grants share all files.
+
+### Access hook
+
+The grants permit an operation on all files of the tenant. Add `access` to the settings to decide on each call. This example gives each user one folder:
+
+```ts
+access: ({ claims, operation, name }) => {
+  const sub = (claims as { sub?: unknown } | undefined)?.sub;
+  if (typeof sub !== 'string' || sub === '' || sub.includes('/')) {
+    return { allow: false, message: 'No file access for this user' };
+  }
+  const folder = `${sub}/`;
+  if (operation === 'list') return { allow: true, prefix: folder };
+  return name.startsWith(folder) ? { allow: true } : { allow: false, message: 'Use your own folder' };
+},
+```
+
+- `operation` is `upload`, `download`, `list` or `remove`. `name` is the file name, and a list has none. `claims` is the value that `McpAuth.verify` returned. The hook can return a Promise.
+- The hook runs after the grant and argument checks. It does not replace the grants.
+- `{ allow: false, message }` returns status 403 with your message and sends no request.
+- `{ allow: true, prefix }` limits a list to one folder. A `prefix` argument outside that folder returns status 403. `{ allow: true }` with no `prefix` key permits the complete list.
+- A decision that is not valid returns status 500 with no detail and sends no request. Examples are no decision, a refusal with no message, `prefix: undefined`, and a `prefix` for an operation other than `list`.
+- A `prefix` with a character or segment that a file name cannot have also returns status 500: `\`, `%`, a control character, an empty segment, `.` or `..`. Make sure that your user IDs do not have them, or encode the IDs.
+- `create_file_link` does not call the hook. A caller with the `download` grant and a platform session can share each file of the tenant. A person who has a link skips the hook until the link expires.
 
 ### File links
 
@@ -173,7 +205,7 @@ Authorization: Bearer <user token>
 X-Apso-Operator-Token: <platform session>
 ```
 
-- The tenant comes from the user token, through `verify` and `caller`. The caller needs the `download` grant. The platform session does not change the tenant.
+- The tenant comes from the user token, through `verify` and `caller`, or from the setting `tenant`. The caller needs the `download` grant. The platform session does not change the tenant.
 - The tool list has `create_file_link` only when the request has the `X-Apso-Operator-Token` header. The list does not show if the platform permits the operator to share files. The platform decides that for each link.
 - A call without the header returns status 401 and sends no request.
 - The header must have one value of 1 to 8192 visible ASCII characters, with no space and no comma. Do not add `Bearer`. Each other value has the same result as no header.

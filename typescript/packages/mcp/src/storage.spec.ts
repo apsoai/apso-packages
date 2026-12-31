@@ -11,6 +11,7 @@ import { NestFactory } from '@nestjs/core';
 import { ApiProperty, DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { StorageError } from '@apso/sdk';
 import { MCP_AUTH, MCP_STORAGE, McpAuth, McpStorage, McpStorageGrant, McpTool, mountMcp } from './index';
 
 const BUCKET = '5f0c6f1e-2a4b-4c1d-9e3f-0a1b2c3d4e5f';
@@ -546,7 +547,9 @@ describe('@apso/mcp storage tools', () => {
 
       fs.writeFileSync(
         path.join(tmp, 'consumer.ts'),
-        `import { MCP_STORAGE, McpOptions, McpStorage, McpStorageCaller, McpStorageGrant } from '@apso/mcp';
+        `import {
+  MCP_STORAGE, McpOptions, McpStorage, McpStorageAccess, McpStorageAccessRequest, McpStorageCaller, McpStorageGrant, McpStorageOperation,
+} from '@apso/mcp';
 const grants: McpStorageGrant[] = ['upload', 'write', 'list', 'download', 'remove'];
 const caller: McpStorageCaller = { tenant: 'acme', grants };
 const storage: McpStorage = {
@@ -556,6 +559,14 @@ const storage: McpStorage = {
 };
 export const options: McpOptions = { storage };
 export const provider = { provide: MCP_STORAGE, useValue: storage };
+export const operations: McpStorageOperation[] = ['upload', 'download', 'list', 'remove'];
+const access = ({ claims, operation, name }: McpStorageAccessRequest): McpStorageAccess => {
+  const sub = (claims as { sub?: unknown } | undefined)?.sub;
+  if (typeof sub !== 'string' || sub === '' || sub.includes('/')) return { allow: false, message: 'No file access for this user' };
+  if (operation === 'list') return { allow: true, prefix: sub };
+  return name.startsWith(sub + '/') ? { allow: true } : { allow: false, message: 'Use your own folder' };
+};
+export const limited: McpStorage = { ...storage, tenant: 'default', caller: () => ({ grants }), access };
 `,
       );
       const consumer = path.join(tmp, 'tsconfig.json');
@@ -1019,5 +1030,209 @@ export const provider = { provide: MCP_STORAGE, useValue: storage };
     expect(arrived.join()).toContain(SESSION);
     expect(finished.length).toBeGreaterThan(0);
     expect(finished.join()).not.toContain(SESSION);
+  });
+
+  // Scenarios of issue 214. The access hook decides on each call of the 4 file tools.
+  const USER = { sub: 'user-a', tenant: 'acme', grants: GRANTS };
+  const FAILURE = { status: 500, message: 'Storage request failed' };
+  const REFUSAL = { allow: false, message: 'Use your own folder' };
+  const FILE_TOOLS = ['upload_file', 'download_file', 'list_files', 'delete_file'];
+  const connectUser = async (changes: object = {}) =>
+    connect(await boot({ auth: authFor({ 'Bearer good': USER }), storage: storage(changes) }));
+  const seedAll = (tenant: string, names: string[]) =>
+    names.forEach((name, index) => stub.seed(tenant, name, [CURRENT], `object-${index + 1}`));
+  const names = (result: Awaited<ReturnType<typeof call>>) => result.json().objects.map((object: any) => object.name);
+  const expectNoRequest = () => {
+    expect(stub.requests).toHaveLength(0);
+    expect(applicationToken).not.toHaveBeenCalled();
+  };
+
+  test('[214.1] calls the platform when the access hook permits the tool call', async () => {
+    const client = await connectUser({ access: () => ({ allow: true }) });
+    const result = await call(client, 'upload_file', { name: 'user-a/a.pdf', content: 'AP+A' });
+    expect(stub.requests.map(({ method, url }) => [method, url])).toEqual([['POST', `${scopePath('acme')}/objects?name=user-a%2Fa.pdf`]]);
+    expect(result.isError).toBe(false);
+    expect(result.json().name).toBe('user-a/a.pdf');
+  });
+
+  test.each(FILE_TOOLS)('[214.2] returns the hook message and sends no request when the access hook refuses %s', async (tool) => {
+    stub.seed('acme', 'invoice.pdf');
+    const client = await connectUser({ access: () => REFUSAL });
+    expectError(await call(client, tool), { status: 403, message: 'Use your own folder' });
+    expectNoRequest();
+  });
+
+  test.each([
+    ['upload_file', { operation: 'upload', name: 'user-a/a.pdf' }],
+    ['download_file', { operation: 'download', name: 'user-a/a.pdf' }],
+    ['delete_file', { operation: 'remove', name: 'user-a/a.pdf' }],
+    ['list_files', { operation: 'list' }],
+  ])('[214.3] gives the access hook the claims, the operation and the file name of %s', async (tool, expected) => {
+    stub.seed('acme', 'user-a/a.pdf');
+    const access = jest.fn().mockResolvedValue({ allow: true });
+    // list_files gets the unknown argument name also. It must not reach the hook.
+    const result = await call(await connectUser({ access }), tool, { ...VALID[tool], name: 'user-a/a.pdf' });
+    expect(result.isError).toBe(false);
+    expect(access).toHaveBeenCalledTimes(1);
+    const [request] = access.mock.calls[0];
+    expect(request.claims).toBe(USER);
+    expect(Object.keys(request).sort()).toEqual(['claims', ...Object.keys(expected)].sort());
+    expect(request).toMatchObject(expected);
+  });
+
+  test.each(['user-a', 'user-a/'])('[214.4] limits list_files to the folder that the access hook returns as %s', async (prefix) => {
+    seedAll('acme', ['user-a/a.pdf', 'user-a/2026/b.pdf', 'user-ab/c.pdf', 'user-b/user-a/d.pdf']);
+    const result = await call(await connectUser({ access: () => ({ allow: true, prefix }) }), 'list_files');
+    expect(stub.requests.map(({ url }) => url)).toEqual([`${scopePath('acme')}/objects?filter=user-a%2F`]);
+    expect(result.isError).toBe(false);
+    expect(names(result)).toEqual(['user-a/a.pdf', 'user-a/2026/b.pdf']);
+    expect(result.json().count).toBe(2);
+  });
+
+  test.each(['user-b/', 'user-ab', 'user-b/user-a/'])('[214.5] refuses the list_files prefix %s outside the folder of the access hook', async (prefix) => {
+    const client = await connectUser({ access: () => ({ allow: true, prefix: 'user-a/' }) });
+    expectError(await call(client, 'list_files', { prefix }), { status: 403, message: 'prefix must be in the folder user-a/' });
+    expectNoRequest();
+  });
+
+  test('[214.6] keeps the current behavior when McpStorage has no access hook', async () => {
+    seedAll('acme', ['user-a/a.pdf', 'user-b/b.pdf']);
+    // A count and a field that the package does not make show that the body has no change.
+    const object = (name: string) => ({ id: name, name, versionId: CURRENT, size: 3, mimeType: 'application/pdf' });
+    const page = { objects: [object('user-a/a.pdf'), object('user-b/b.pdf')], count: 7, hasMore: false, nextCursor: null, region: 'eu' };
+    stub.override = ({ url }) => (url.includes('limit=10') ? { body: page } : undefined);
+    const client = await connectUser();
+    const listed = await call(client, 'list_files', { limit: 10, filter: '.pdf' });
+    expect(stub.requests.map(({ url }) => url)).toEqual([`${scopePath('acme')}/objects?limit=10&filter=.pdf`]);
+    expect(listed.isError).toBe(false);
+    expect(listed.text).toBe(JSON.stringify(page));
+    expect((await call(client, 'download_file', { name: 'user-b/b.pdf' })).isError).toBe(false);
+    for (const { url } of stub.requests) expect(url).toContain('/tenants/acme/');
+  });
+
+  const fixedTenantCallers: Array<[string, object]> = [
+    ['tenant "acme" with all grants', { tenant: 'acme', grants: GRANTS }],
+    ['no tenant field and all grants', { grants: GRANTS }],
+  ];
+  test.each(fixedTenantCallers)('[214.7] sends the storage request to the tenant of the service for a caller with %s', async (_, caller) => {
+    const client = await connectUser({ tenant: 'default', caller: () => caller });
+    for (const tool of FILE_TOOLS) {
+      const before = stub.requests.length;
+      expect((await call(client, tool)).isError).toBe(false);
+      expect(stub.requests.length).toBeGreaterThan(before);
+    }
+    for (const { url, headers } of stub.requests) {
+      expect(url).toContain('/tenants/default/');
+      expect(headers.authorization).toBe('ApsoApplication app-default');
+    }
+  });
+
+  test('[214.8] does not call the access hook for create_file_link', async () => {
+    stub.seed('acme', 'invoice.pdf');
+    const access = jest.fn().mockReturnValue(REFUSAL);
+    const result = await call(await connectOperator({ storage: storage({ access }) }), 'create_file_link');
+    expect(result.isError).toBe(false);
+    expect(result.json()).toEqual({ url: LINK_URL, expiresIn: 3600 });
+    expect(access).not.toHaveBeenCalled();
+  });
+
+  const invalidDecisions: Array<[string, string, () => unknown]> = [
+    ['list_files', 'throws a StorageError', () => { throw new StorageError('secret-pem', 418); }],
+    ['list_files', 'returns a Promise that rejects', () => Promise.reject(new Error('secret-pem'))],
+    ['list_files', 'returns undefined', () => undefined],
+    ['list_files', 'returns true', () => true],
+    ['list_files', 'returns allow "false"', () => ({ allow: 'false' })],
+    ['list_files', 'returns null', () => null],
+    ['list_files', 'returns allow false with no message', () => ({ allow: false })],
+    ['list_files', 'returns allow false with message " "', () => ({ allow: false, message: ' ' })],
+    ['list_files', 'returns allow false with message 7', () => ({ allow: false, message: 7 })],
+    ['list_files', 'returns the key prefix with the value undefined', () => ({ allow: true, prefix: undefined })],
+    ['list_files', 'returns prefix ""', () => ({ allow: true, prefix: '' })],
+    ['list_files', 'returns prefix "/"', () => ({ allow: true, prefix: '/' })],
+    ['list_files', 'returns prefix "user-a/../user-b"', () => ({ allow: true, prefix: 'user-a/../user-b' })],
+    ['upload_file', 'returns prefix "user-a/"', () => ({ allow: true, prefix: 'user-a/' })],
+  ];
+  test.each(invalidDecisions)('[214.9] sends no request for %s when the access hook %s', async (tool, _, access) => {
+    const result = await call(await connectUser({ access }), tool);
+    expectError(result, FAILURE);
+    expect(result.text).not.toContain('secret-pem');
+    expectNoRequest();
+  });
+
+  test.each(['upload_file', 'download_file', 'delete_file'])(
+    '[214.10] refuses a file name of %s that leaves its folder after the access hook permits it',
+    async (tool) => {
+      const access = jest.fn(({ name }) => (name.startsWith('user-a/') ? { allow: true } : REFUSAL));
+      const result = await call(await connectUser({ access }), tool, { ...VALID[tool], name: 'user-a/../user-b/x.pdf' });
+      expectError(result, { status: 400, message: 'Invalid file name' });
+      expect(access).toHaveReturnedWith({ allow: true });
+      expectNoRequest();
+    },
+  );
+
+  test('[214.11] applies the prefix and filter arguments in the folder of the access hook', async () => {
+    seedAll('acme', ['user-a/a.pdf', 'user-a/2026/b.pdf', 'user-a/2026/c.txt', 'user-b/user-a/2026/d.pdf']);
+    const client = await connectUser({ access: () => ({ allow: true, prefix: 'user-a/' }) });
+    const result = await call(client, 'list_files', { prefix: 'user-a/2026', filter: '.pdf' });
+    expect(stub.requests.map(({ url }) => url)).toEqual([`${scopePath('acme')}/objects?filter=user-a%2F2026%2F`]);
+    expect(names(result)).toEqual(['user-a/2026/b.pdf']);
+    expect(result.json().count).toBe(1);
+  });
+
+  test('[214.12] keeps the page cursor when a page has names outside the folder', async () => {
+    const foreign = { id: 'object-1', name: 'user-b/user-a/d.pdf', versionId: CURRENT, size: 3, mimeType: 'application/pdf' };
+    stub.override = () => (stub.requests.length === 1 ? { body: { objects: [foreign], count: 2, hasMore: true, nextCursor: 'a+b' } } : undefined);
+    const client = await connectUser({ access: () => ({ allow: true, prefix: 'user-a/' }) });
+    const first = await call(client, 'list_files', { limit: 1 });
+    expect(first.isError).toBe(false);
+    expect(first.json()).toEqual({ objects: [], count: 0, hasMore: true, nextCursor: 'a+b' });
+    await call(client, 'list_files', { limit: 1, cursor: 'a+b' });
+    expect(stub.requests).toHaveLength(2);
+    expect(stub.requests[1].url).toBe(`${scopePath('acme')}/objects?limit=1&cursor=a%2Bb&filter=user-a%2F`);
+  });
+
+  test('[214.13] limits list_files to the prefix argument when there is no access hook', async () => {
+    seedAll('acme', ['user-a/a.pdf', 'user-ab/c.pdf']);
+    expect(names(await call(await connectUser(), 'list_files', { prefix: 'user-a' }))).toEqual(['user-a/a.pdf']);
+  });
+
+  test.each([[7], [''], ['/'], ['user-a/../b'], ['user-a//b']])('[214.14] rejects the list_files prefix %j', async (prefix) => {
+    const result = await call(await connectUser(), 'list_files', { prefix });
+    expectError(result, { status: 400, message: expect.stringMatching(/^prefix /) });
+    expectNoRequest();
+  });
+
+  const invalidSettings: Array<[string, object, string]> = [
+    ['tenant ""', { tenant: '' }, 'tenant'],
+    ['tenant "../x"', { tenant: '../x' }, 'tenant'],
+    ['tenant null', { tenant: null }, 'tenant'],
+    ['access hook null', { access: null }, 'access'],
+    ['access hook "user-a/"', { access: 'user-a/' }, 'access'],
+  ];
+  test.each(invalidSettings)('[214.15] stops startup with %s', async (_, changes, text) => {
+    const { mount } = await create({ auth: good, storage: storage(changes) });
+    expect(mount).toThrow(text);
+  });
+
+  const earlyRefusals: Array<[string, object, Record<string, unknown>, number, string]> = [
+    ['no tenant field', { grants: GRANTS }, {}, 403, 'No storage access for this caller'],
+    ['no list grant', { tenant: 'acme', grants: GRANTS.filter((grant) => grant !== 'list') }, {}, 403, 'Missing storage grant: list'],
+    ['limit 0', { tenant: 'acme', grants: GRANTS }, { limit: 0 }, 400, 'limit must be an integer from 1 to 1000'],
+  ];
+  test.each(earlyRefusals)('[214.16] does not call the access hook when an earlier check refuses %s', async (_, caller, args, status, message) => {
+    const access = jest.fn().mockReturnValue({ allow: true });
+    expectError(await call(await connectUser({ access, caller: () => caller }), 'list_files', args), { status, message });
+    expect(access).not.toHaveBeenCalled();
+    expectNoRequest();
+  });
+
+  test.each(fixedTenantCallers)('[214.17] creates a file link in the tenant of the service for a caller with %s', async (_, caller) => {
+    stub.seed('default', 'invoice.pdf');
+    const client = await connectOperator({ storage: storage({ tenant: 'default', caller: () => caller }) });
+    expect((await call(client, 'create_file_link')).isError).toBe(false);
+    expect(stub.requests).toHaveLength(2);
+    for (const { url } of stub.requests) expect(url).toContain('/tenants/default/');
+    expect(stub.requests[0].headers.authorization).toBe('ApsoApplication app-default');
+    expect(links().map(({ headers }) => headers.authorization)).toEqual([`Bearer ${SESSION}`]);
   });
 });
