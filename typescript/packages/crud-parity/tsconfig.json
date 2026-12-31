@@ -51,6 +51,9 @@
       "@apso/mcp": [
         "../mcp/src/index.ts"
       ],
+      "@apso/sdk": [
+        "../sdk/src/index.ts"
+      ],
       "@modelcontextprotocol/sdk/*": [
         "node_modules/@modelcontextprotocol/sdk/dist/cjs/*"
       ]

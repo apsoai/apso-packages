@@ -528,6 +528,9 @@ describe('@apso/mcp with an internal and an external address', () => {
     const tsc = path.join(nm, '.bin', 'tsc');
 
     if (!fs.existsSync(path.join(pkgDir, 'dist', 'index.d.ts'))) {
+      // The declarations of @apso/sdk come first: this package imports them.
+      const sdkDir = path.resolve(pkgDir, '..', 'sdk');
+      if (!fs.existsSync(path.join(sdkDir, 'dist', 'index.d.ts'))) execFileSync(tsc, ['-p', sdkDir], { stdio: 'pipe' });
       execFileSync(tsc, ['-p', path.join(pkgDir, 'tsconfig.json')], { stdio: 'pipe' });
     }
 
