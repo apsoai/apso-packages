@@ -1,4 +1,10 @@
 ## Unreleased
 
+- Moved the tool `create_file_link` from the internal address (`/mcp/internal`) to `/mcp`. The platform session of the operator now comes from the `X-Apso-Operator-Token` header, and the tenant comes from the user token. Operators must send a user token and the `X-Apso-Operator-Token` header to `/mcp`. The tool list has the tool only when the request has the header. An app with no `MCP_AUTH` does not serve the tool, because it has no `/mcp`.
+- `@apso/mcp` removes the `X-Apso-Operator-Token` header from each request before it calls `verify` or a route. The CORS allowed headers include it.
+- Added a limit of 1 MiB for each file to `upload_file` and `download_file`. A larger file returns status 413. Before, an upload had a limit of approximately 3 MB.
+
+## 0.6.0
+
 - Added the tools `upload_file`, `download_file`, `list_files` and `delete_file` for services with file storage. Provide a `McpStorage` under `MCP_STORAGE` or as the `storage` option of `mountMcp`. Each call uses the tenant and grants of the verified caller. Apps without a storage configuration are unchanged.
 - Added the tool `create_file_link` on the internal address (`/mcp/internal`) for services with file storage. It sends the Bearer credential of the operator to the platform link route, which authorizes each link. An internal address with `authorization` in `ignoredHeaders` does not serve the tool.

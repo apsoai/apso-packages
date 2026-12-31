@@ -179,7 +179,7 @@ export interface McpOrigin {
 // What a browser client has to send and read on the MCP endpoint (Streamable
 // HTTP transport and RFC 9728 challenge). Request headers are reflected from
 // the preflight when it names them; this list is the fallback.
-const CORS_ALLOW_HEADERS = 'Authorization, Content-Type, Accept, Mcp-Protocol-Version, Mcp-Session-Id, Last-Event-ID, X-Api-Key, X-Request-Id';
+const CORS_ALLOW_HEADERS = 'Authorization, Content-Type, Accept, Mcp-Protocol-Version, Mcp-Session-Id, Last-Event-ID, X-Api-Key, X-Request-Id, X-Apso-Operator-Token';
 const CORS_EXPOSE_HEADERS = 'WWW-Authenticate, Mcp-Session-Id, Mcp-Protocol-Version, X-Request-Id';
 
 const PRM_PATH = '/.well-known/oauth-protected-resource';
@@ -213,8 +213,29 @@ const inline = (document: OpenApiDocument, node: any, seen: string[] = []): any 
 
 const ignoredHeaders = (auth?: McpAuth): string[] => (auth?.ignoredHeaders ?? []).map((header) => header.toLowerCase());
 
-/** The token of a Bearer credential, without the scheme. Undefined for each other credential. */
-const bearerToken = (authorization?: string): string | undefined => /^Bearer +(\S+)$/i.exec(authorization ?? '')?.[1];
+/** Carries the platform session of the operator, without a scheme. */
+const OPERATOR_HEADER = 'x-apso-operator-token';
+
+/**
+ * Remove the operator session from the request and return it. Undefined when
+ * the header is absent or is not one safe value. The header is removed in each
+ * case, so no later code can read it.
+ */
+function takeOperatorToken(req: IncomingMessage): string | undefined {
+  // Before the change to rawHeaders: at the first read, Node builds these two sets from
+  // rawHeaders with its original length, so a read after the change throws.
+  const { headers, headersDistinct } = req;
+  const value = headers[OPERATOR_HEADER];
+  delete headers[OPERATOR_HEADER];
+  // Old Node versions have no headersDistinct.
+  if (headersDistinct) delete headersDistinct[OPERATOR_HEADER];
+  // rawHeaders has a name and then its value. Go backwards, so a removal does not move the next pair.
+  for (let i = req.rawHeaders.length - 2; i >= 0; i -= 2) {
+    if (req.rawHeaders[i].toLowerCase() === OPERATOR_HEADER) req.rawHeaders.splice(i, 2);
+  }
+  // Two headers arrive as one value with a comma: Node joins them with ", " and a proxy can use ",".
+  return typeof value === 'string' && /^[!-~]{1,8192}$/.test(value) && !value.includes(',') ? value : undefined;
+}
 
 /** Build the tool list from the routes marked with @McpTool in an OpenAPI document. */
 export function toolsFromDocument(document: OpenApiDocument): McpRouteTool[] {
@@ -417,11 +438,12 @@ function metadataUrl(resource: URL): string {
  * tenant and grants come from the verified caller. The returned list has the
  * route tools only.
  *
- * The internal address also serves create_file_link. The platform authorizes
- * each link with the Bearer credential of the MCP request, so the tool sends
- * that credential to the platform link route and to no other route. An address
- * that has authorization in ignoredHeaders does not serve the tool, because
- * that address does not check the credential.
+ * The external address also serves create_file_link. The platform authorizes
+ * each link with the platform session of the operator, which the client sends
+ * in the X-Apso-Operator-Token header. The tenant still comes from the verified
+ * user. The tool list has the tool only when the request has the header, and a
+ * call without it gets status 401. Each address removes the header from the
+ * request first, so the session goes to the platform link route only.
  */
 export function mountMcp(app: INestApplication, document: OpenApiDocument, options: McpOptions = {}): McpRouteTool[] {
   const tools = toolsFromDocument(document);
@@ -449,14 +471,13 @@ export function mountMcp(app: INestApplication, document: OpenApiDocument, optio
   }
   const internalPath = `${mcpPath}/internal`;
   const fileTools = storage ? storageTools : [];
-  const internalTools = storage && !ignoredHeaders(internal).includes('authorization') ? [...fileTools, storageLinkTool] : fileTools;
   // One address per audience. The internal one is mounted first: Express
   // matches a mount path as a prefix, so mcpPath would answer for it. With a
   // check for the internal address and no sign-in, mcpPath is not served:
   // nothing is left open beside the checked address.
   const endpoints: Array<{ path: string; auth?: McpAuth; files: StorageToolDefinition[] }> = [
-    ...(internal ? [{ path: internalPath, auth: internal, files: internalTools }] : []),
-    ...(external || !internal ? [{ path: mcpPath, auth: external, files: fileTools }] : []),
+    ...(internal ? [{ path: internalPath, auth: internal, files: fileTools }] : []),
+    ...(external || !internal ? [{ path: mcpPath, auth: external, files: storage ? [...fileTools, storageLinkTool] : fileTools }] : []),
   ];
   // Before the first app.use, so a startup error leaves no route mounted.
   for (const { name } of endpoints.flatMap((endpoint) => endpoint.files)) {
@@ -518,6 +539,8 @@ export function mountMcp(app: INestApplication, document: OpenApiDocument, optio
   const scopeList = (auth?: McpAuth) =>
     (auth?.scopesSupported ?? []).filter((scope) => /^[\x21\x23-\x5B\x5D-\x7E]+$/.test(scope)).join(' ');
   const serve = ({ path, auth, files }: (typeof endpoints)[number], scopes = scopeList(auth)) => app.use(path, async (req: IncomingMessage, res: ServerResponse) => {
+    // First, so the callback, the routes and the logs cannot read the session.
+    const operatorToken = takeOperatorToken(req);
     const ignored = ignoredHeaders(auth);
     const origin = req.headers.origin;
     if (origin) {
@@ -569,13 +592,14 @@ export function mountMcp(app: INestApplication, document: OpenApiDocument, optio
       { name: options.name ?? document.info?.title ?? 'api', version: options.version ?? document.info?.version ?? '1.0' },
       { capabilities: { tools: {} } },
     );
-    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...routeTools, ...files] }));
+    const listed = operatorToken ? files : files.filter((tool) => tool !== storageLinkTool);
+    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...routeTools, ...listed] }));
     server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
       if (storage && files.some((candidate) => candidate.name === params.name)) {
         // No route runs, so name the tool on the MCP request itself for the audit log.
         const mcp: McpOrigin = { tool: params.name, ...(clientId ? { clientId } : {}) };
         (req as any).apso = { ...(req as any).apso, mcp };
-        return callStorageTool(storage, params.name, params.arguments ?? {}, claims, bearerToken(req.headers.authorization));
+        return callStorageTool(storage, params.name, params.arguments ?? {}, claims, operatorToken);
       }
       const tool = tools.find((candidate) => candidate.name === params.name);
       if (!tool) {
