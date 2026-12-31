@@ -15,6 +15,29 @@ export interface McpStorageCaller {
   grants: readonly McpStorageGrant[];
 }
 
+/** The file tool operation that the access hook decides on. */
+export type McpStorageOperation = 'upload' | 'download' | 'list' | 'remove';
+
+/**
+ * One file tool call, as the access hook gets it. claims is the value that
+ * McpAuth.verify returned. name is the file name of the call. A list has none.
+ */
+export type McpStorageAccessRequest =
+  | { claims: unknown; operation: 'list'; name?: undefined }
+  | { claims: unknown; operation: Exclude<McpStorageOperation, 'list'>; name: string };
+
+/**
+ * The decision of the access hook. The caller sees the message of a refusal,
+ * with status 403. prefix limits a list to one folder and is valid for the
+ * operation list only.
+ *
+ * Omit the key prefix to permit the complete list. The key prefix with the
+ * value undefined gives status 500, so an absent claim cannot open the
+ * complete list. Each other result that is not one of these types also gives
+ * status 500.
+ */
+export type McpStorageAccess = { allow: true; prefix?: string } | { allow: false; message: string };
+
 /** File storage of the service. The caller of a tool cannot change these values. */
 export interface McpStorage {
   /** Platform API origin and base path. */
@@ -25,12 +48,25 @@ export interface McpStorage {
   /** Bucket ID. */
   bucket: string;
   /**
-   * Maps the value that McpAuth.verify returned to the tenant and grants.
-   * Return undefined to refuse the caller.
+   * One tenant for each storage path, for example default. It replaces the
+   * tenant of the caller, also for create_file_link. Without an access hook,
+   * all callers with the grants share all files of this tenant.
    */
-  caller: (claims: unknown) => McpStorageCaller | undefined;
+  tenant?: string;
+  /**
+   * Maps the value that McpAuth.verify returned to the tenant and grants.
+   * Return undefined to refuse the caller. The tenant is necessary only when
+   * the storage has no fixed tenant.
+   */
+  caller: (claims: unknown) => { tenant?: string; grants: readonly McpStorageGrant[] } | undefined;
   /** Returns the ApsoApplication JWT for this caller. */
   applicationToken: (caller: McpStorageCaller, claims: unknown) => string | Promise<string>;
+  /**
+   * Permits, refuses or limits one call of a file tool, after the grant and
+   * argument checks. Without it, the grants decide. create_file_link does not
+   * call it. If it throws, the call gets status 500 with no detail.
+   */
+  access?: (request: McpStorageAccessRequest) => McpStorageAccess | Promise<McpStorageAccess>;
 }
 
 // The types below stay internal to the package: index.ts does not export them.
@@ -47,8 +83,10 @@ type Args = Record<string, unknown>;
 
 interface StorageTool extends StorageToolDefinition {
   grants: McpStorageGrant[];
-  /** Checks the arguments and returns the storage call. */
-  prepare: (args: Args) => (bucket: ReturnType<StorageClient['from']>) => Promise<unknown>;
+  /** The operation for the access hook. A tool without it does not call the hook. */
+  operation?: McpStorageOperation;
+  /** Checks the arguments and returns the storage call. folder is the folder of the access hook, for list only. */
+  prepare: (args: Args) => (bucket: ReturnType<StorageClient['from']>, folder?: string) => Promise<unknown>;
 }
 
 /** An error whose status and message the caller may read. */
@@ -81,6 +119,22 @@ function optionalText(args: Args, key: string): string | undefined {
   return value;
 }
 
+/**
+ * Makes a folder with one / at the end from a prefix, so user-a does not
+ * include user-ab. Returns undefined for a value that is not a folder name.
+ * The rules are those of checkName in @apso/sdk.
+ */
+function folderOf(prefix: unknown): string | undefined {
+  if (typeof prefix !== 'string') return undefined;
+  const path = prefix.replace(/\/$/, '');
+  const valid =
+    !/[\\%\x00-\x1f\x7f-\x9f]/.test(path) &&
+    path.split('/').every((part) => part !== '' && part !== '.' && part !== '..') &&
+    // A lone surrogate does not survive the encoding of the query.
+    new URLSearchParams({ path }).get('path') === path;
+  return valid ? `${path}/` : undefined;
+}
+
 /** Largest file that upload_file and download_file accept: 1 MiB. The Go and Python services have the same limit. */
 const MAX_FILE_BYTES = 1048576;
 /** Length of the base64 text of MAX_FILE_BYTES: 1398104. */
@@ -97,6 +151,7 @@ const TOOLS: StorageTool[] = [
     name: 'upload_file',
     description: 'Upload a file. An upload replaces the current version of a file with the same name. The maximum file size is 1 MiB.',
     grants: ['upload', 'write'],
+    operation: 'upload',
     inputSchema: {
       type: 'object',
       properties: {
@@ -126,6 +181,7 @@ const TOOLS: StorageTool[] = [
     name: 'download_file',
     description: 'Download the current version of a file. The result has the file bytes as base64. The maximum file size is 1 MiB.',
     grants: ['download'],
+    operation: 'download',
     inputSchema: { type: 'object', properties: { name: NAME }, required: ['name'] },
     annotations: { readOnlyHint: true, destructiveHint: false },
     prepare: (args) => {
@@ -139,14 +195,22 @@ const TOOLS: StorageTool[] = [
   },
   {
     name: 'list_files',
-    description: 'List files. When hasMore is true, call again with the same filter and nextCursor as cursor.',
+    description:
+      'List files. When hasMore is true, call again with the same prefix and filter, and nextCursor as cursor. ' +
+      'A page can have fewer files than limit, or no files, when hasMore is true.',
     grants: ['list'],
+    operation: 'list',
     inputSchema: {
       type: 'object',
       properties: {
         limit: { type: 'integer', minimum: 1, maximum: 1000, description: 'Maximum number of files in the result.' },
         cursor: { type: 'string', description: 'nextCursor of the previous result.' },
         filter: { type: 'string', description: 'Text to find in the file name.' },
+        prefix: {
+          type: 'string',
+          minLength: 1,
+          description: 'Folder to list, for example reports/2026. The result has the files in this folder and its subfolders only.',
+        },
       },
       required: [],
     },
@@ -156,7 +220,20 @@ const TOOLS: StorageTool[] = [
       check(limit === undefined || (Number.isInteger(limit) && limit >= 1 && limit <= 1000), 'limit must be an integer from 1 to 1000');
       const cursor = optionalText(args, 'cursor');
       const filter = optionalText(args, 'filter');
-      return (bucket) => bucket.list({ limit, cursor, filter });
+      const requested = folderOf(args.prefix);
+      check(args.prefix === undefined || requested !== undefined, 'prefix must be a folder name, for example reports/2026');
+      return async (bucket, permitted) => {
+        if (requested !== undefined && permitted !== undefined && !requested.startsWith(permitted)) {
+          throw new ToolError(403, `prefix must be in the folder ${permitted}`);
+        }
+        const folder = requested ?? permitted;
+        if (folder === undefined) return bucket.list({ limit, cursor, filter });
+        // The platform finds the filter text at any position in the name, so the result needs an exact check.
+        const page = await bucket.list({ limit, cursor, filter: folder });
+        const objects = page.objects.filter(({ name }) => name.startsWith(folder) && name.includes(filter ?? ''));
+        // The platform count includes files in other folders.
+        return { objects, count: objects.length, hasMore: page.hasMore, nextCursor: page.nextCursor };
+      };
     },
   },
   {
@@ -165,6 +242,7 @@ const TOOLS: StorageTool[] = [
       'Delete a file. Without version, this deletes the complete file with all its versions. ' +
       'With version, this deletes that version only. If that version is the current one, an older version becomes the current file.',
     grants: ['remove'],
+    operation: 'remove',
     inputSchema: {
       type: 'object',
       properties: {
@@ -248,6 +326,12 @@ export function assertStorage(storage: McpStorage): void {
       throw new Error(`MCP storage: ${field} must be 1-128 letters, digits, _ or -`);
     }
   }
+  if (storage.tenant !== undefined && !isSegment(storage.tenant)) {
+    throw new Error('MCP storage: tenant must be 1-128 letters, digits, _ or -');
+  }
+  if (storage.access !== undefined && typeof storage.access !== 'function') {
+    throw new Error('MCP storage: access must be a function');
+  }
   let protocol: string | undefined;
   try {
     protocol = new URL(storage.baseURL).protocol;
@@ -274,8 +358,34 @@ function errorBody(error: unknown): { status: number; code?: string; message: st
 }
 
 /**
+ * Ask the access hook for its decision on one call. Returns the folder that
+ * limits a list. Each result that is not a valid decision refuses the call.
+ */
+async function checkAccess(storage: McpStorage, request: McpStorageAccessRequest): Promise<string | undefined> {
+  if (storage.access === undefined) return undefined;
+  let decision: unknown;
+  try {
+    decision = await storage.access(request);
+  } catch {
+    // Handled below. An error of the hook never reaches the caller, whatever its class.
+  }
+  if (typeof decision === 'object' && decision !== null) {
+    const { allow, message } = decision as { allow?: unknown; message?: unknown };
+    // \p{C} has the control and format characters, which are not visible.
+    if (allow === false && typeof message === 'string' && /[^\s\p{C}]/u.test(message)) throw new ToolError(403, message);
+    if (allow === true) {
+      // The key is the test: an absent claim gives prefix undefined, which must not open the complete list.
+      if (!('prefix' in decision)) return undefined;
+      const folder = request.operation === 'list' ? folderOf(decision.prefix) : undefined;
+      if (folder !== undefined) return folder;
+    }
+  }
+  throw new Error('access returned no valid decision');
+}
+
+/**
  * Run one storage tool as the verified caller. The scope never comes from the
- * arguments. Only the link tool uses operatorToken, the platform session of
+ * arguments. The access hook decides on each file tool call. Only the link tool uses operatorToken, the platform session of
  * the operator. Without it, the SDK refuses the link with status 401.
  */
 export async function callStorageTool(
@@ -288,13 +398,18 @@ export async function callStorageTool(
   try {
     const tool = [...TOOLS, LINK_TOOL].find((candidate) => candidate.name === name)!;
     const caller = storage.caller(claims);
-    const tenant = caller?.tenant;
+    const tenant = storage.tenant === undefined ? caller?.tenant : storage.tenant;
     if (!caller || !isSegment(tenant) || !Array.isArray(caller.grants)) {
       throw new ToolError(403, 'No storage access for this caller');
     }
     const missing = tool.grants.find((grant) => !caller.grants.includes(grant));
     if (missing) throw new ToolError(403, `Missing storage grant: ${missing}`);
+    // The platform refuses a token whose tenant is not the tenant in the path, so both use this caller.
+    const effective = storage.tenant === undefined ? (caller as McpStorageCaller) : { ...caller, tenant };
     const run = tool.prepare(args);
+    const { operation } = tool;
+    const folder =
+      operation && (await checkAccess(storage, operation === 'list' ? { claims, operation } : { claims, operation, name: fileName(args) }));
 
     const { workspace, service, environment } = storage;
     const client = new StorageClient({
@@ -304,7 +419,7 @@ export async function callStorageTool(
         applicationToken: async () => {
           let token: unknown;
           try {
-            token = await storage.applicationToken(caller, claims);
+            token = await storage.applicationToken(effective, claims);
           } catch {
             // Handled below. An error of the callback never reaches the caller, whatever its class.
           }
@@ -314,7 +429,7 @@ export async function callStorageTool(
         linkAccessToken: tool === LINK_TOOL ? operatorToken : undefined,
       },
     });
-    return result(await run(client.from(storage.bucket)), false);
+    return result(await run(client.from(storage.bucket), folder), false);
   } catch (error) {
     return result(errorBody(error), true);
   }
