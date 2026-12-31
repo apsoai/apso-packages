@@ -8,7 +8,14 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprot
 import { assertStorage, callStorageTool, MCP_STORAGE, McpStorage, StorageToolDefinition, storageLinkTool, storageTools } from './storage';
 
 export { MCP_STORAGE } from './storage';
-export type { McpStorage, McpStorageCaller, McpStorageGrant } from './storage';
+export type {
+  McpStorage,
+  McpStorageAccess,
+  McpStorageAccessRequest,
+  McpStorageCaller,
+  McpStorageGrant,
+  McpStorageOperation,
+} from './storage';
 
 /**
  * Minimal structural OpenAPI 3 document shape accepted by toolsFromDocument and
@@ -435,15 +442,17 @@ function metadataUrl(resource: URL): string {
  *
  * With file storage (McpStorage), the endpoint also serves upload_file,
  * download_file, list_files and delete_file. They need a McpAuth, because the
- * tenant and grants come from the verified caller. The returned list has the
- * route tools only.
+ * grants come from the verified caller. The tenant comes from the caller also,
+ * unless the storage has a fixed tenant. The access hook of the storage can
+ * refuse or limit each call. The returned list has the route tools only.
  *
  * The external address also serves create_file_link. The platform authorizes
  * each link with the platform session of the operator, which the client sends
- * in the X-Apso-Operator-Token header. The tenant still comes from the verified
- * user. The tool list has the tool only when the request has the header, and a
- * call without it gets status 401. Each address removes the header from the
- * request first, so the session goes to the platform link route only.
+ * in the X-Apso-Operator-Token header. The tenant is the same as for the file
+ * tools, and the access hook is not called. The tool list has the tool only
+ * when the request has the header, and a call without it gets status 401. Each
+ * address removes the header from the request first, so the session goes to the
+ * platform link route only.
  */
 export function mountMcp(app: INestApplication, document: OpenApiDocument, options: McpOptions = {}): McpRouteTool[] {
   const tools = toolsFromDocument(document);

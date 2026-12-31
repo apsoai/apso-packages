@@ -1,5 +1,12 @@
 ## Unreleased
 
+- Added the optional access hook `access` to `McpStorage`. It gets the claims, the operation and the file name of each file tool call, and can refuse the call or limit `list_files` to one folder. `create_file_link` does not call it.
+- Added the optional `tenant` to `McpStorage`: one storage tenant for all callers. `caller` can then return no tenant.
+- Added the optional argument `prefix` to `list_files`. It limits the list to one folder.
+- Added the types `McpStorageAccess`, `McpStorageAccessRequest` and `McpStorageOperation`. The return type of `McpStorage.caller` now has an optional `tenant`, so code that calls `caller` directly must handle an absent tenant.
+
+## 0.7.0
+
 - Moved the tool `create_file_link` from the internal address (`/mcp/internal`) to `/mcp`. The platform session of the operator now comes from the `X-Apso-Operator-Token` header, and the tenant comes from the user token. Operators must send a user token and the `X-Apso-Operator-Token` header to `/mcp`. The tool list has the tool only when the request has the header. An app with no `MCP_AUTH` does not serve the tool, because it has no `/mcp`.
 - `@apso/mcp` removes the `X-Apso-Operator-Token` header from each request before it calls `verify` or a route. The CORS allowed headers include it.
 - Added a limit of 1 MiB for each file to `upload_file` and `download_file`. A larger file returns status 413. Before, an upload had a limit of approximately 3 MB.
