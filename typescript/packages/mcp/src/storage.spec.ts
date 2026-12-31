@@ -1334,18 +1334,23 @@ export const limited: McpStorage = { ...storage, tenant: 'default', caller: () =
     },
   );
 
-  test('[217.10] sends one platform list request with caller limit, cursor and filter for prefixes', async () => {
+  test('[217.10] sends one platform list request without caller filter and filters permitted pages locally', async () => {
     stub.override = () => ({
       body: {
-        objects: [listObject('user-a/report.pdf'), listObject('org-1/report.pdf'), listObject('other/report.pdf')],
-        count: 3,
+        objects: [
+          listObject('user-a/report.pdf'),
+          listObject('org-1/report.pdf'),
+          listObject('user-a/notes.txt'),
+          listObject('other/report.pdf'),
+        ],
+        count: 4,
         hasMore: true,
         nextCursor: 'c2',
       },
     });
     const client = await connectUser({ access: () => ({ allow: true, prefixes: ['user-a/', 'org-1/'] }) });
     const result = await call(client, 'list_files', { limit: 10, cursor: 'a+b', filter: 'report' });
-    expect(stub.requests.map(({ url }) => url)).toEqual([`${scopePath('acme')}/objects?limit=10&cursor=a%2Bb&filter=report`]);
+    expect(stub.requests.map(({ url }) => url)).toEqual([`${scopePath('acme')}/objects?limit=10&cursor=a%2Bb`]);
     expect(result.isError).toBe(false);
     expect(names(result)).toEqual(['user-a/report.pdf', 'org-1/report.pdf']);
     expect(result.json()).toMatchObject({ count: 2, hasMore: true, nextCursor: 'c2' });
@@ -1421,5 +1426,30 @@ export const limited: McpStorage = { ...storage, tenant: 'default', caller: () =
       message: 'prefix must be in the folder user-a/',
     });
     expectNoRequest();
+  });
+
+  test('[217.17] does not let caller filter probe unpermitted folders through hasMore or nextCursor', async () => {
+    const all = [listObject('other/secret-deal.pdf'), listObject('other/secret-draft.pdf')];
+    stub.override = (request) => {
+      const url = new URL(request.url, 'http://stub');
+      const filter = url.searchParams.get('filter') ?? '';
+      const limit = Number(url.searchParams.get('limit') ?? all.length);
+      const start = Number(url.searchParams.get('cursor') ?? 0);
+      const matched = all.filter(({ name }) => name.includes(filter));
+      const objects = matched.slice(start, start + limit);
+      const hasMore = start + limit < matched.length;
+      return { body: { objects, count: objects.length, hasMore, nextCursor: hasMore ? String(start + limit) : null } };
+    };
+    const client = await connectUser({ access: () => ({ allow: true, prefixes: ['user-a/', 'org-1/'] }) });
+    const matchProbe = await call(client, 'list_files', { limit: 1, filter: 'other/secret-' });
+    const missProbe = await call(client, 'list_files', { limit: 1, filter: 'other/nonexistent-' });
+    expect(stub.requests.map(({ url }) => url)).toEqual([
+      `${scopePath('acme')}/objects?limit=1`,
+      `${scopePath('acme')}/objects?limit=1`,
+    ]);
+    expect(matchProbe.isError).toBe(false);
+    expect(missProbe.isError).toBe(false);
+    expect(matchProbe.json()).toEqual({ objects: [], count: 0, hasMore: true, nextCursor: '1' });
+    expect(missProbe.json()).toEqual(matchProbe.json());
   });
 });

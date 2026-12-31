@@ -261,10 +261,12 @@ const TOOLS: StorageTool[] = [
           // The platform count includes files in other folders.
           return { objects, count: objects.length, hasMore: page.hasMore, nextCursor: page.nextCursor };
         }
-        // The platform receives filter and can return files from other folders, so keep only permitted prefixes.
-        const page = await bucket.list({ limit, cursor, filter });
-        const objects = page.objects.filter(({ name }) => permitted!.some((prefix) => name.startsWith(prefix)));
-        // The platform count includes files in other folders.
+        // Do not send the caller filter on an unscoped query, or filter can probe other folders via hasMore and nextCursor.
+        const page = await bucket.list({ limit, cursor });
+        const objects = page.objects.filter(
+          ({ name }) => permitted!.some((prefix) => name.startsWith(prefix)) && name.includes(filter ?? ''),
+        );
+        // The platform count includes files in other folders. hasMore and nextCursor still reflect the platform page.
         return { objects, count: objects.length, hasMore: page.hasMore, nextCursor: page.nextCursor };
       };
     },

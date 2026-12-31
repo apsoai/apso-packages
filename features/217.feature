@@ -122,13 +122,13 @@ Feature: Multiple permitted folders for list_files in @apso/mcp
       | download_file |
       | delete_file   |
 
-  @api @regression @positive
-  Scenario: [217.10] Send one platform list request with caller limit, cursor and filter for prefixes
+  @api @regression @positive @security
+  Scenario: [217.10] Send one platform list request without caller filter and filter permitted pages locally
     Given the access hook returns {"allow":true,"prefixes":["user-a/","org-1/"]}
-    And the storage list response has the names "user-a/report.pdf", "org-1/report.pdf" and "other/report.pdf", count 3, hasMore true and nextCursor "c2"
+    And the storage list response has the names "user-a/report.pdf", "org-1/report.pdf", "user-a/notes.txt" and "other/report.pdf", count 4, hasMore true and nextCursor "c2"
     When the client calls list_files with limit 10, cursor "a+b" and filter "report"
     Then the storage API receives 1 request
-    And the request URL ends with "/objects?limit=10&cursor=a%2Bb&filter=report"
+    And the request URL ends with "/objects?limit=10&cursor=a%2Bb"
     And the tool result has isError false
     And the tool result has only the names "user-a/report.pdf" and "org-1/report.pdf"
     And the tool result has count 2, hasMore true and nextCursor "c2"
@@ -195,3 +195,13 @@ Feature: Multiple permitted folders for list_files in @apso/mcp
     Then the tool result has isError true and is {"status":403,"message":"prefix must be in the folder user-a/"}
     And the storage API receives no request
     And the applicationToken callback receives no call
+
+  @api @critical @negative @security
+  Scenario: [217.17] Do not let caller filter probe unpermitted folders through hasMore or nextCursor
+    Given tenant "acme" has the files "other/secret-deal.pdf" and "other/secret-draft.pdf"
+    And the access hook returns {"allow":true,"prefixes":["user-a/","org-1/"]}
+    And the storage stub filters by the filter query parameter and paginates with limit and cursor
+    When the client calls list_files with limit 1 and filter "other/secret-"
+    And the client calls list_files with limit 1 and filter "other/nonexistent-"
+    Then the two request URLs both end with "/objects?limit=1"
+    And both tool results have no objects, count 0, hasMore true and the same nextCursor
