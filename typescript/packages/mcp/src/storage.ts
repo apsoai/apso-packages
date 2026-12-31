@@ -81,12 +81,21 @@ function optionalText(args: Args, key: string): string | undefined {
   return value;
 }
 
+/** Largest file that upload_file and download_file accept: 1 MiB. The Go and Python services have the same limit. */
+const MAX_FILE_BYTES = 1048576;
+/** Length of the base64 text of MAX_FILE_BYTES: 1398104. */
+const MAX_BASE64_LENGTH = Math.ceil(MAX_FILE_BYTES / 3) * 4;
+
+function checkSize(valid: boolean): void {
+  if (!valid) throw new ToolError(413, 'The file is larger than 1 MiB');
+}
+
 const NAME = { type: 'string', minLength: 1, description: 'File name. It can have folders, for example reports/2026/invoice.pdf.' };
 
 const TOOLS: StorageTool[] = [
   {
     name: 'upload_file',
-    description: 'Upload a file. An upload replaces the current version of a file with the same name.',
+    description: 'Upload a file. An upload replaces the current version of a file with the same name. The maximum file size is 1 MiB.',
     grants: ['upload', 'write'],
     inputSchema: {
       type: 'object',
@@ -102,9 +111,12 @@ const TOOLS: StorageTool[] = [
       const name = fileName(args);
       const { content } = args;
       check(typeof content === 'string', 'content must be a base64 string');
+      checkSize(content.length <= MAX_BASE64_LENGTH);
       const bytes = Buffer.from(content, 'base64');
       // Buffer skips characters that are not base64, so compare the round trip.
       check(bytes.toString('base64') === content, 'content must be a base64 string');
+      // Base64 text of the maximum length can hold 1 or 2 more bytes than the limit.
+      checkSize(bytes.length <= MAX_FILE_BYTES);
       const contentType = optionalText(args, 'contentType');
       check(contentType === undefined || MIME_TYPE.test(contentType), 'contentType must be a MIME type without parameters');
       return async (bucket) => (await bucket.upload(name, bytes, { contentType })).object;
@@ -112,7 +124,7 @@ const TOOLS: StorageTool[] = [
   },
   {
     name: 'download_file',
-    description: 'Download the current version of a file. The result has the file bytes as base64.',
+    description: 'Download the current version of a file. The result has the file bytes as base64. The maximum file size is 1 MiB.',
     grants: ['download'],
     inputSchema: { type: 'object', properties: { name: NAME }, required: ['name'] },
     annotations: { readOnlyHint: true, destructiveHint: false },
@@ -120,6 +132,7 @@ const TOOLS: StorageTool[] = [
       const name = fileName(args);
       return async (bucket) => {
         const bytes = Buffer.from(await bucket.download(name));
+        checkSize(bytes.length <= MAX_FILE_BYTES);
         return { name, size: bytes.length, content: bytes.toString('base64') };
       };
     },
@@ -178,7 +191,7 @@ const TOOLS: StorageTool[] = [
 // The platform link route has the same limit: 7 days.
 const MAX_LINK_SECONDS = 604800;
 
-/** The tool that needs the platform session of the operator. It is not in TOOLS, because only the internal address serves it. */
+/** The tool that needs the platform session of the operator. It is not in TOOLS, because only the external address serves it. */
 const LINK_TOOL: StorageTool = {
   name: 'create_file_link',
   description:
@@ -225,7 +238,7 @@ const definition = ({ name, description, inputSchema, annotations }: StorageTool
 /** The file tools as an MCP client lists them. Each address serves them. */
 export const storageTools: StorageToolDefinition[] = TOOLS.map(definition);
 
-/** The link tool as an MCP client lists it. Only the internal address serves it. */
+/** The link tool as an MCP client lists it. Only the external address serves it. */
 export const storageLinkTool: StorageToolDefinition = definition(LINK_TOOL);
 
 /** Stops startup when a value of the storage configuration is not safe to build a URL from. */

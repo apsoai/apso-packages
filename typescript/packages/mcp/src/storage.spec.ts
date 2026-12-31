@@ -1,12 +1,12 @@
 import 'reflect-metadata';
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
-import { createServer, IncomingHttpHeaders, IncomingMessage, Server, ServerResponse } from 'http';
+import { createServer, IncomingHttpHeaders, IncomingMessage, OutgoingHttpHeaders, request as httpRequest, Server, ServerResponse } from 'http';
 import { AddressInfo } from 'net';
 import * as os from 'os';
 import * as path from 'path';
 import { inspect } from 'util';
-import { Body, Controller, Get, INestApplication, Module, Param, Post, UnauthorizedException } from '@nestjs/common';
+import { Body, Controller, Get, INestApplication, Module, Param, Post, Req, UnauthorizedException } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { ApiProperty, DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -69,8 +69,8 @@ class StubStorage {
     this.files = {};
     this.override = undefined;
   }
-  seed(tenant: string, name: string, versions = [CURRENT]) {
-    const file = { id: 'object-1', name, mimeType: 'application/pdf', versions: versions.map((id) => ({ id, bytes: Buffer.from([0, 255, 128]) })) };
+  seed(tenant: string, name: string, versions = [CURRENT], id = 'object-1', bytes = Buffer.from([0, 255, 128])) {
+    const file = { id, name, mimeType: 'application/pdf', versions: versions.map((version) => ({ id: version, bytes })) };
     (this.files[tenant] ??= []).push(file);
     return file;
   }
@@ -152,6 +152,19 @@ class ClashController {
   }
 }
 
+/** Request headers that the route of HeadersController received. */
+const routeHeaders: IncomingHttpHeaders[] = [];
+
+@Controller('headers')
+class HeadersController {
+  @Get()
+  @McpTool({ name: 'list_notes' })
+  list(@Req() req: IncomingMessage) {
+    routeHeaders.push({ ...req.headers });
+    return [];
+  }
+}
+
 @Controller('link-clash')
 class LinkClashController {
   @Get()
@@ -202,6 +215,7 @@ describe('@apso/mcp storage tools', () => {
     auth?: McpAuth;
     internal?: McpAuth;
     storage?: McpStorage;
+    allowedOrigins?: string[];
     before?: (req: any, res: any, next: () => void) => void;
   }
   const create = async ({ controllers = [], providers = [], before, ...options }: Setup) => {
@@ -595,19 +609,12 @@ export const provider = { provide: MCP_STORAGE, useValue: storage };
     expect(seen.filter((apso) => apso.mcp)).toEqual([{ caller: { type: 'user' }, mcp: { tool: 'delete_file', clientId: 'claude-web' } }]);
   });
 
-  // Scenarios of issue 206. The operator calls the internal address with a platform session.
+  // Scenarios of issues 206 and 211. The operator sends a user token and a platform session to /mcp.
   const LINK_TOOLS = [...STORAGE_TOOLS, 'create_file_link'].sort();
-  const operator = authFor({ 'Bearer operator': { tenant: 'acme', grants: GRANTS } });
-  /** Accepts an API key, so the Authorization header stays unchecked. */
-  const keyAuth: McpAuth = {
-    authorizationServers: [],
-    verify: async (req) => {
-      if (req.headers['x-api-key'] !== 'sk_good') throw new UnauthorizedException();
-      return { tenant: 'acme', grants: GRANTS };
-    },
-  };
-  const bootInternal = async (setup: Setup = {}) => `${await boot({ internal: operator, ...setup })}/internal`;
-  const connectOperator = async (setup: Setup = {}) => connect(await bootInternal(setup), { authorization: 'Bearer operator' });
+  const SESSION = 'operator-session';
+  const NO_SESSION = { status: 401, message: 'A platform user session is required to issue links' };
+  const withSession = (session = SESSION, authorization = 'Bearer good') => ({ authorization, 'x-apso-operator-token': session });
+  const connectOperator = async (setup: Setup = {}) => connect(await boot(setup), withSession());
   const toolNames = async (client: Client) => (await client.listTools()).tools.map((tool) => tool.name).sort();
   const links = () => stub.requests.filter((request) => request.url.endsWith('/links'));
   const linkBodies = () => links().map((request) => JSON.parse(request.body.toString()));
@@ -615,27 +622,33 @@ export const provider = { provide: MCP_STORAGE, useValue: storage };
     stub.override = ({ url }) => (url.endsWith('/links') ? reply : undefined);
   };
 
+  /** Records each write to stdout, stderr and the console methods while run is active. */
+  const recordWrites = async (run: () => Promise<void>) => {
+    const methods = ['log', 'info', 'warn', 'error', 'debug', 'trace', 'dir'] as const;
+    const spies: jest.SpyInstance[] = [
+      jest.spyOn(process.stdout, 'write').mockReturnValue(true),
+      jest.spyOn(process.stderr, 'write').mockReturnValue(true),
+      ...methods.map((method) => jest.spyOn(console, method).mockImplementation(() => undefined)),
+    ];
+    try {
+      await run();
+      return spies.flatMap((spy) => spy.mock.calls.flat()).map((value) => (typeof value === 'string' ? value : inspect(value))).join('\n');
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+  };
+
   test('[206.1] creates a file link with the credential of the operator', async () => {
     stub.seed('acme', 'invoice.pdf');
-    const internal = authFor({
-      'Bearer operator': { tenant: 'acme', grants: GRANTS },
-      'bearer operator': { tenant: 'acme', grants: GRANTS },
-    });
-    const url = await bootInternal({ internal });
-    const result = await call(await connect(url, { authorization: 'Bearer operator' }), 'create_file_link');
+    const result = await call(await connectOperator(), 'create_file_link');
     expect(links()).toHaveLength(1);
     const [request] = links();
     expect(request.method).toBe('POST');
     expect(request.url).toBe(`${scopePath('acme')}/objects/object-1/links`);
-    expect(request.headers.authorization).toBe('Bearer operator');
+    expect(request.headers.authorization).toBe(`Bearer ${SESSION}`);
     expect(linkBodies()).toEqual([{ version: CURRENT, expiresIn: 3600 }]);
     expect(result.isError).toBe(false);
     expect(result.json()).toEqual({ url: LINK_URL, expiresIn: 3600 });
-
-    const lower = await call(await connect(url, { authorization: 'bearer operator' }), 'create_file_link');
-    expect(lower.isError).toBe(false);
-    expect(links()).toHaveLength(2);
-    expect(links()[1].headers.authorization).toBe('Bearer operator');
   });
 
   test('[206.2] creates a link for a selected file version', async () => {
@@ -646,15 +659,6 @@ export const provider = { provide: MCP_STORAGE, useValue: storage };
     expect(result.json().expiresIn).toBe(600);
   });
 
-  test('[206.3] keeps create_file_link off the address for end users', async () => {
-    stub.seed('acme', 'invoice.pdf');
-    // The internal address exists, so only the address decides.
-    const client = await connect(await boot({ internal: operator }));
-    expect(await toolNames(client)).toEqual(STORAGE_TOOLS);
-    expect(await call(client, 'create_file_link')).toMatchObject({ isError: true, text: 'Unknown tool create_file_link' });
-    expect(stub.requests).toHaveLength(0);
-  });
-
   test.each([
     [401, 'Invalid or expired session'],
     [403, 'Storage operation denied'],
@@ -663,29 +667,6 @@ export const provider = { provide: MCP_STORAGE, useValue: storage };
     refuseLinks({ status, body: { message } });
     expectError(await call(await connectOperator(), 'create_file_link'), { status, message });
     expect(links()).toHaveLength(1);
-  });
-
-  const noBearer: Array<[string, Record<string, string>]> = [
-    ['no Authorization header', {}],
-    ['Authorization "ApsoApplication app-acme"', { authorization: 'ApsoApplication app-acme' }],
-    ['Authorization "Bearer"', { authorization: 'Bearer' }],
-    ['Authorization "Bearer a b"', { authorization: 'Bearer a b' }],
-  ];
-  test.each(noBearer)('[206.5] refuses a call with %s', async (_, headers) => {
-    stub.seed('acme', 'invoice.pdf');
-    const client = await connect(await bootInternal({ internal: keyAuth }), { 'x-api-key': 'sk_good', ...headers });
-    expectError(await call(client, 'create_file_link'), { status: 401, message: 'A platform user session is required to issue links' });
-    expect(stub.requests).toHaveLength(0);
-    expect(applicationToken).not.toHaveBeenCalled();
-  });
-
-  test('[206.6] omits create_file_link when the internal address ignores the Authorization header', async () => {
-    stub.seed('acme', 'invoice.pdf');
-    const url = await bootInternal({ internal: { ...keyAuth, ignoredHeaders: ['Authorization'] } });
-    const client = await connect(url, { 'x-api-key': 'sk_good', authorization: 'Bearer operator' });
-    expect(await toolNames(client)).toEqual(STORAGE_TOOLS);
-    expect(await call(client, 'create_file_link')).toMatchObject({ isError: true, text: 'Unknown tool create_file_link' });
-    expect(stub.requests).toHaveLength(0);
   });
 
   test('[206.7] ignores scope values in the arguments of create_file_link', async () => {
@@ -704,15 +685,12 @@ export const provider = { provide: MCP_STORAGE, useValue: storage };
     stub.seed('globex', 'invoice.pdf');
     const config = Object.freeze(storage());
     const before = { ...config };
-    const url = await bootInternal({
+    const url = await boot({
       storage: config,
-      internal: authFor({
-        'Bearer operator': { tenant: 'acme', grants: GRANTS },
-        'Bearer operator2': { tenant: 'globex', grants: GRANTS },
-      }),
+      auth: authFor({ 'Bearer good': { tenant: 'acme', grants: GRANTS }, 'Bearer other': { tenant: 'globex', grants: GRANTS } }),
     });
-    const acme = await connect(url, { authorization: 'Bearer operator' });
-    const globex = await connect(url, { authorization: 'Bearer operator2' });
+    const acme = await connect(url, withSession());
+    const globex = await connect(url, withSession('operator-session-2', 'Bearer other'));
 
     // Holds the first request until the second one arrives, so the calls overlap.
     let release!: () => void;
@@ -729,8 +707,8 @@ export const provider = { provide: MCP_STORAGE, useValue: storage };
     expect(Object.fromEntries(seen)).toEqual({
       [`${scopePath('acme')}/objects`]: 'ApsoApplication app-acme',
       [`${scopePath('globex')}/objects`]: 'ApsoApplication app-globex',
-      [`${scopePath('acme')}/objects/object-1/links`]: 'Bearer operator',
-      [`${scopePath('globex')}/objects/object-1/links`]: 'Bearer operator2',
+      [`${scopePath('acme')}/objects/object-1/links`]: 'Bearer operator-session',
+      [`${scopePath('globex')}/objects/object-1/links`]: 'Bearer operator-session-2',
     });
     expect(config).toEqual(before);
   });
@@ -766,32 +744,26 @@ export const provider = { provide: MCP_STORAGE, useValue: storage };
 
   test('[206.11] rejects a link call from a caller without the download grant', async () => {
     stub.seed('acme', 'invoice.pdf');
-    const internal = authFor({ 'Bearer operator': { tenant: 'acme', grants: GRANTS.filter((grant) => grant !== 'download') } });
-    expectError(await call(await connectOperator({ internal }), 'create_file_link'), { status: 403, message: 'Missing storage grant: download' });
+    const auth = authFor({ 'Bearer good': { tenant: 'acme', grants: GRANTS.filter((grant) => grant !== 'download') } });
+    const refusal = { status: 403, message: 'Missing storage grant: download' };
+    const url = await boot({ auth });
+    expectError(await call(await connect(url, withSession()), 'create_file_link'), refusal);
+    // The grant check comes before the check of the operator session.
+    expectError(await call(await connect(url), 'create_file_link'), refusal);
     expect(stub.requests).toHaveLength(0);
   });
 
   test('[206.12] keeps the link and the credential out of the logs', async () => {
     stub.seed('acme', 'invoice.pdf');
     const client = await connectOperator();
-    const methods = ['log', 'info', 'warn', 'error', 'debug', 'trace', 'dir'] as const;
-    const spies: jest.SpyInstance[] = [
-      jest.spyOn(process.stdout, 'write').mockReturnValue(true),
-      jest.spyOn(process.stderr, 'write').mockReturnValue(true),
-      ...methods.map((method) => jest.spyOn(console, method).mockImplementation(() => undefined)),
-    ];
     const results: Array<Awaited<ReturnType<typeof call>>> = [];
-    let written = '';
-    try {
+    const written = await recordWrites(async () => {
       for (const status of [200, 401, 403, 503]) {
         stub.override = undefined;
         if (status !== 200) refuseLinks({ status, body: { message: 'Refused' } });
         results.push(await call(client, 'create_file_link'));
       }
-    } finally {
-      written = spies.flatMap((spy) => spy.mock.calls.flat()).map((value) => (typeof value === 'string' ? value : inspect(value))).join('\n');
-      for (const spy of spies) spy.mockRestore();
-    }
+    });
     expect(results.map((result) => (result.isError ? result.json().status : 200))).toEqual([200, 401, 403, 503]);
     expect(links()).toHaveLength(4);
     expect(written).not.toContain('operator');
@@ -815,19 +787,11 @@ export const provider = { provide: MCP_STORAGE, useValue: storage };
     expect(await toolNames(plain)).toEqual(['list_notes', 'publish_note']);
   });
 
-  test('[206.14] stops startup only when a marked route name conflicts with a served link tool', async () => {
-    const mountWith = async (internal?: McpAuth) =>
-      (await create({ auth: good, storage: storage(), controllers: [LinkClashController], internal })).mount;
-    expect(await mountWith(operator)).toThrow('already named "create_file_link"');
-    expect(await mountWith()).not.toThrow();
-    expect(await mountWith({ ...keyAuth, ignoredHeaders: ['Authorization'] })).not.toThrow();
-  });
-
   test('[206.15] names create_file_link on the MCP request for the audit log', async () => {
     stub.seed('acme', 'invoice.pdf');
     const seen: any[] = [];
     const client = await connectOperator({
-      internal: authFor({ 'Bearer operator': { tenant: 'acme', grants: GRANTS, clientId: 'ops-agent' } }),
+      auth: authFor({ 'Bearer good': { tenant: 'acme', grants: GRANTS, clientId: 'ops-agent' } }),
       before: (req, res, next) => {
         res.on('finish', () => seen.push(req.apso));
         next();
@@ -844,5 +808,216 @@ export const provider = { provide: MCP_STORAGE, useValue: storage };
     expect(linkBodies()).toEqual([{ version: CURRENT, expiresIn }]);
     expect(result.isError).toBe(false);
     expect(result.json().expiresIn).toBe(expiresIn);
+  });
+
+  /**
+   * Sends one JSON-RPC request with http.request, which sends an array value as separate headers.
+   * fetch joins the values before it sends them.
+   */
+  const post = (url: string, headers: OutgoingHttpHeaders, method: string, params: object = {}) =>
+    new Promise<{ status: number; body: any }>((resolve, reject) => {
+      const request = httpRequest(
+        url,
+        { method: 'POST', headers: { accept: 'application/json, text/event-stream', 'content-type': 'application/json', ...headers } },
+        async (response) => {
+          let text = '';
+          for await (const chunk of response) text += chunk;
+          resolve({ status: response.statusCode!, body: JSON.parse(text) });
+        },
+      );
+      request.on('error', reject);
+      request.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }));
+    });
+  const listed = ({ body }: { body: any }) => body.result.tools.map((tool: any) => tool.name).sort();
+  const LINK_CALL = { name: 'create_file_link', arguments: VALID.create_file_link };
+
+  /**
+   * A middleware before mountMcp. It records the header sets when a request arrives and when its response finishes.
+   * It reads headersDistinct first, because Node then keeps a copy.
+   */
+  const recordRequests = () => {
+    const arrived: string[] = [];
+    const finished: string[] = [];
+    const before: Setup['before'] = (req, res, next) => {
+      const snapshot = () => JSON.stringify([req.headersDistinct, req.headers, req.rawHeaders, req.apso]);
+      arrived.push(snapshot());
+      res.on('finish', () => finished.push(snapshot()));
+      next();
+    };
+    return { arrived, finished, before };
+  };
+
+  test('[211.1] creates a file link for the tenant of the user token', async () => {
+    stub.seed('acme', 'invoice.pdf');
+    const result = await call(await connectOperator(), 'create_file_link');
+    expect(stub.requests).toHaveLength(2);
+    const [list, link] = stub.requests;
+    expect(list.headers.authorization).toBe('ApsoApplication app-acme');
+    expect(link.method).toBe('POST');
+    expect(link.url).toBe(`${scopePath('acme')}/objects/object-1/links`);
+    expect(link.headers.authorization).toBe('Bearer operator-session');
+    expect(linkBodies()).toEqual([{ version: CURRENT, expiresIn: 3600 }]);
+    for (const { url, headers, body } of stub.requests) {
+      expect(headers).not.toHaveProperty('x-apso-operator-token');
+      expect(JSON.stringify([url, headers, body.toString()])).not.toContain('Bearer good');
+    }
+    expect(result.isError).toBe(false);
+    expect(result.json()).toEqual({ url: LINK_URL, expiresIn: 3600 });
+  });
+
+  test('[211.2] lists create_file_link when the request has the operator header', async () => {
+    expect(await toolNames(await connectOperator())).toEqual(LINK_TOOLS);
+    expect(stub.requests).toHaveLength(0);
+  });
+
+  test('[211.3] omits create_file_link from the tool list without the operator header', async () => {
+    const url = await boot();
+    expect(await toolNames(await connect(url, withSession()))).toContain('create_file_link');
+    expect(await toolNames(await connect(url))).toEqual(STORAGE_TOOLS);
+  });
+
+  test('[211.4] refuses a create_file_link call without the operator header', async () => {
+    stub.seed('acme', 'invoice.pdf');
+    expectError(await call(await connect(await boot()), 'create_file_link'), NO_SESSION);
+    expect(stub.requests).toHaveLength(0);
+    expect(applicationToken).not.toHaveBeenCalled();
+  });
+
+  const operatorHeaders: Array<[string, string | string[], boolean]> = [
+    ['8192 letters', 'a'.repeat(8192), true],
+    ['8193 letters', 'a'.repeat(8193), false],
+    ['an empty value', '', false],
+    ['"Bearer operator-session"', 'Bearer operator-session', false],
+    ['"session-a,session-b"', 'session-a,session-b', false],
+    ['two headers', ['session-a', 'session-b'], false],
+  ];
+  test.each(operatorHeaders)('[211.5] uses an operator header only when it has one safe value: %s', async (_, value, accepted) => {
+    stub.seed('acme', 'invoice.pdf');
+    const url = await boot();
+    const headers = { authorization: 'Bearer good', 'x-apso-operator-token': value };
+    expect(listed(await post(url, headers, 'tools/list'))).toEqual(accepted ? LINK_TOOLS : STORAGE_TOOLS);
+    const { result } = (await post(url, headers, 'tools/call', LINK_CALL)).body;
+    expect(result.isError).toBe(!accepted);
+    if (!accepted) expect(JSON.parse(result.content[0].text)).toEqual(NO_SESSION);
+    expect(stub.requests).toHaveLength(accepted ? 2 : 0);
+    expect(applicationToken).toHaveBeenCalledTimes(accepted ? 1 : 0);
+  });
+
+  test('[211.6] refuses a link for a file of a different tenant', async () => {
+    stub.seed('globex', 'secret.pdf');
+    const result = await call(await connectOperator(), 'create_file_link', { name: 'secret.pdf', tenant: 'globex' });
+    expectError(result, { status: 404, message: 'File not found' });
+    expect(stub.requests.length).toBeGreaterThan(0);
+    for (const request of stub.requests) expect(request.url).toContain('/tenants/acme/');
+    expect(links()).toHaveLength(0);
+  });
+
+  test.each(['/mcp', '/mcp/internal'])('[211.7] keeps the operator session out of route handler requests and log lines on %s', async (address) => {
+    stub.seed('acme', 'invoice.pdf');
+    routeHeaders.length = 0;
+    const verified: string[] = [];
+    const auth: McpAuth = {
+      ...good,
+      verify: async (req) => {
+        verified.push(JSON.stringify([req.headers, req.headersDistinct, req.rawHeaders]));
+        return good.verify(req);
+      },
+    };
+    const { arrived, finished, before } = recordRequests();
+    const url = (await boot({ auth, internal: auth, controllers: [HeadersController], before })).replace('/mcp', address);
+    const client = await connect(url, withSession());
+    const results: string[] = [];
+    const written = await recordWrites(async () => {
+      results.push((await call(client, 'list_notes')).text, (await call(client, 'create_file_link')).text);
+    });
+    expect(routeHeaders).toHaveLength(1);
+    // The client did send the session, so the checks below can fail.
+    expect(arrived.join()).toContain(SESSION);
+    expect(verified.length).toBeGreaterThan(0);
+    expect(finished.length).toBeGreaterThan(0);
+    expect(links()).toHaveLength(address === '/mcp' ? 1 : 0);
+    for (const text of [JSON.stringify(routeHeaders), ...verified, ...finished, ...results, written]) expect(text).not.toContain(SESSION);
+  });
+
+  test('[211.8] serves no create_file_link on the internal address', async () => {
+    stub.seed('acme', 'invoice.pdf');
+    const internal = authFor({ 'Bearer operator': { tenant: 'acme', grants: GRANTS } });
+    const client = await connect(`${await boot({ internal })}/internal`, withSession(SESSION, 'Bearer operator'));
+    expect(await toolNames(client)).toEqual(STORAGE_TOOLS);
+    expect(await call(client, 'create_file_link')).toMatchObject({ isError: true, text: 'Unknown tool create_file_link' });
+    expect(stub.requests).toHaveLength(0);
+  });
+
+  test('[211.9] allows X-Apso-Operator-Token in the CORS allowed headers', async () => {
+    const origin = 'https://agent.example.com';
+    const response = await fetch(await boot({ allowedOrigins: [origin] }), { method: 'OPTIONS', headers: { origin } });
+    expect(response.status).toBe(204);
+    expect(response.headers.get('access-control-allow-headers')!.split(', ')).toContain('X-Apso-Operator-Token');
+  });
+
+  test('[211.10] stops startup when a marked route has the name of the link tool on the external address', async () => {
+    const setup = { storage: storage(), controllers: [LinkClashController] };
+    expect((await create({ ...setup, auth: good })).mount).toThrow('already named "create_file_link"');
+    expect((await create({ ...setup, internal: good })).mount).not.toThrow();
+  });
+
+  test('[211.11] refuses an operator session without a verified user', async () => {
+    stub.seed('acme', 'invoice.pdf');
+    const { status } = await post(await boot(), { 'x-apso-operator-token': SESSION }, 'tools/call', LINK_CALL);
+    expect(status).toBe(401);
+    expect(stub.requests).toHaveLength(0);
+  });
+
+  const TOO_LARGE = { status: 413, message: 'The file is larger than 1 MiB' };
+
+  test('[211.12] limits an upload to 1 MiB', async () => {
+    const client = await connect(await boot());
+    const upload = (size: number) => call(client, 'upload_file', { name: 'max.bin', content: Buffer.alloc(size, 1).toString('base64') });
+    expect((await upload(1048576)).isError).toBe(false);
+    expect(stub.requests.map((request) => request.body.length)).toEqual([1048576]);
+    // The base64 text of 1048577 bytes has the length limit, so only the decoded length refuses it.
+    for (const size of [1048577, 1048579]) expectError(await upload(size), TOO_LARGE);
+    expect(stub.requests).toHaveLength(1);
+    expect(applicationToken).toHaveBeenCalledTimes(1);
+  });
+
+  test('[211.13] limits a download to 1 MiB', async () => {
+    stub.seed('acme', 'max.bin', [CURRENT], 'object-1', Buffer.alloc(1048576, 1));
+    stub.seed('acme', 'large.bin', [CURRENT], 'object-2', Buffer.alloc(1048577, 1));
+    const client = await connect(await boot());
+    const largest = await call(client, 'download_file', { name: 'max.bin' });
+    expect(largest.isError).toBe(false);
+    expect(largest.json().size).toBe(1048576);
+    expectError(await call(client, 'download_file', { name: 'large.bin' }), TOO_LARGE);
+  });
+
+  const refusedRequests: Array<[string, OutgoingHttpHeaders, number]> = [
+    ['no Authorization header', { 'x-apso-operator-token': SESSION }, 401],
+    ['an Origin that is not allowed', { ...withSession(), origin: 'https://evil.example.com' }, 403],
+    ['a second operator header', { ...withSession(), 'x-apso-operator-token': [SESSION, 'session-b'] }, 200],
+  ];
+  test.each(refusedRequests)('[211.14] removes the operator header from a request with %s', async (_, headers, status) => {
+    const { arrived, finished, before } = recordRequests();
+    const response = await post(await boot({ before }), headers, 'tools/list');
+    expect(response.status).toBe(status);
+    if (status === 200) expect(listed(response)).toEqual(STORAGE_TOOLS);
+    expect(arrived.join()).toContain(SESSION);
+    expect(finished).toHaveLength(1);
+    expect(finished[0]).not.toContain(SESSION);
+    expect(finished[0]).not.toContain('session-b');
+  });
+
+  test('[211.14] removes the operator header in an app with no storage', async () => {
+    routeHeaders.length = 0;
+    const { arrived, finished, before } = recordRequests();
+    const url = await boot({ storage: undefined, controllers: [HeadersController], before });
+    const { status, body } = await post(url, withSession(), 'tools/call', { name: 'list_notes', arguments: {} });
+    expect(status).toBe(200);
+    expect(body.result.isError).toBe(false);
+    expect(routeHeaders).toHaveLength(1);
+    expect(routeHeaders[0]).not.toHaveProperty('x-apso-operator-token');
+    expect(arrived.join()).toContain(SESSION);
+    expect(finished.length).toBeGreaterThan(0);
+    expect(finished.join()).not.toContain(SESSION);
   });
 });
